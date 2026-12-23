@@ -1,0 +1,762 @@
+//! Installing, starting, stopping and removing Deskslab.
+//!
+//! Everything is per user: no administrator rights, no services, no drivers, no network. What it changes on the
+//! PC, in full:
+//! * the program in `%LOCALAPPDATA%\Programs\Deskslab` and its data in `%LOCALAPPDATA%\Deskslab`;
+//! * a Start menu shortcut, and an entry in "Installed apps" so Windows can remove it;
+//! * one sign-in task (or, where tasks are not allowed, one entry in the user's Run key);
+//! * the desktop picture, which is remembered first and put back on removal;
+//! * a `Workspace` folder, which belongs to the user and stays.
+
+use crate::paths::{paths, same, EXE};
+use crate::settings::Settings;
+use crate::{guide, log, shell, tidy};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use windows::core::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::Security::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Registry::*;
+use windows::Win32::System::TaskScheduler::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Shell::{DesktopWallpaper, IDesktopWallpaper, DESKTOP_WALLPAPER_POSITION};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub const TASK: &str = "Deskslab";
+pub const BAR_CLASS: PCWSTR = w!("DeskslabSideBar");
+pub const WALL_CLASS: PCWSTR = w!("DeskslabWallpaperControl");
+
+// ------------------------------------------------------------------ registry
+
+fn registry_path(sub: &str) -> HSTRING {
+    HSTRING::from(format!("{}\\Microsoft\\Windows\\CurrentVersion\\{sub}", paths().registry()))
+}
+
+enum Value<'a> {
+    Text(&'a str),
+    Number(u32),
+}
+
+fn write_registry(sub: &str, values: &[(&str, Value)]) -> Result<()> {
+    unsafe {
+        let mut key = HKEY::default();
+        let path = registry_path(sub);
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            &path,
+            0,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut key,
+            None,
+        )
+        .ok()?;
+        let mut result = Ok(());
+        for (name, v) in values {
+            let (kind, bytes) = match v {
+                Value::Text(s) => {
+                    (REG_SZ, s.encode_utf16().chain([0]).flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>())
+                }
+                Value::Number(n) => (REG_DWORD, n.to_le_bytes().to_vec()),
+            };
+            result = result.and(RegSetValueExW(key, &HSTRING::from(*name), 0, kind, Some(&bytes)).ok());
+        }
+        let _ = RegCloseKey(key);
+        result
+    }
+}
+
+fn delete_value(sub: &str, name: &str) {
+    unsafe {
+        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, &registry_path(sub), &HSTRING::from(name));
+    }
+}
+
+const UNINSTALL: &str = "Uninstall\\Deskslab";
+
+fn register_app(exe: &Path) -> Result<()> {
+    let (exe, dir) = (exe.display().to_string(), paths().install.display().to_string());
+    let size = fs::metadata(&exe).map(|m| m.len() / 1024).unwrap_or(0) as u32;
+    let remove = format!("\"{exe}\" --uninstall");
+    write_registry(
+        UNINSTALL,
+        &[
+            ("DisplayName", Value::Text("Deskslab")),
+            ("DisplayVersion", Value::Text(env!("CARGO_PKG_VERSION"))),
+            ("Publisher", Value::Text("Deskslab contributors")),
+            ("DisplayIcon", Value::Text(&exe)),
+            ("InstallLocation", Value::Text(&dir)),
+            ("UninstallString", Value::Text(&remove)),
+            ("QuietUninstallString", Value::Text(&format!("{remove} --quiet"))),
+            ("URLInfoAbout", Value::Text(env!("CARGO_PKG_REPOSITORY"))),
+            ("EstimatedSize", Value::Number(size)),
+            ("NoModify", Value::Number(1)),
+            ("NoRepair", Value::Number(1)),
+        ],
+    )
+}
+
+// ------------------------------------------------------------------ starting with Windows
+
+/// `DOMAIN\user` of whoever runs this.
+fn account() -> Option<String> {
+    let (d, u) = (std::env::var("USERDOMAIN").ok()?, std::env::var("USERNAME").ok()?);
+    (!u.is_empty()).then(|| format!("{d}\\{u}"))
+}
+
+fn xml(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// The sign-in task: this user only, never with raised rights, normal priority. A task starts the moment the
+/// user signs in; Windows makes the Startup folder and the Run key wait.
+fn task_xml(exe: &Path, user: &str) -> String {
+    let (exe, user, dir) = (
+        xml(&exe.display().to_string()),
+        xml(user),
+        xml(&exe.parent().map(|d| d.display().to_string()).unwrap_or_default()),
+    );
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Starts the Deskslab side bar and wallpaper when you sign in.</Description></RegistrationInfo>
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>4</Priority>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>{exe}</Command><Arguments>--start</Arguments><WorkingDirectory>{dir}</WorkingDirectory></Exec></Actions>
+</Task>"#
+    )
+}
+
+fn task_folder() -> Result<ITaskFolder> {
+    unsafe {
+        let none = VARIANT::default();
+        let s: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
+        s.Connect(&none, &none, &none, &none)?;
+        s.GetFolder(&BSTR::from("\\"))
+    }
+}
+
+fn add_task(exe: &Path) -> Result<()> {
+    let user = account().ok_or_else(|| Error::from(E_FAIL))?;
+    unsafe {
+        task_folder()?.RegisterTask(
+            &BSTR::from(TASK),
+            &BSTR::from(task_xml(exe, &user)),
+            TASK_CREATE_OR_UPDATE.0,
+            &VARIANT::from(BSTR::from(user)),
+            &VARIANT::default(),
+            TASK_LOGON_INTERACTIVE_TOKEN,
+            &VARIANT::default(),
+        )?;
+    }
+    Ok(())
+}
+
+/// Turn starting with Windows on or off. Returns how it was done, for the log.
+pub fn set_autostart(on: bool) -> Result<&'static str> {
+    let p = paths();
+    if p.sandbox {
+        return Ok("sandbox: not registered");
+    }
+    let exe = p.installed_exe();
+    if !on {
+        if let Ok(f) = task_folder() {
+            let _ = unsafe { f.DeleteTask(&BSTR::from(TASK), 0) };
+        }
+        delete_value("Run", TASK);
+        return Ok("off");
+    }
+    match add_task(&exe) {
+        Ok(()) => {
+            delete_value("Run", TASK);
+            Ok("sign-in task")
+        }
+        Err(e) => {
+            log::note(&format!("no sign-in task ({e}); using the Run key"));
+            write_registry("Run", &[(TASK, Value::Text(&format!("\"{}\" --start", exe.display())))])?;
+            Ok("Run key")
+        }
+    }
+}
+
+// ------------------------------------------------------------------ the desktop picture
+
+/// Remember the desktop picture of every screen, with a copy of the file: Windows overwrites its own copy.
+fn remember_wallpaper() -> Result<()> {
+    let p = paths();
+    let dir = p.data.join("before");
+    if p.sandbox {
+        return Ok(());
+    }
+    fs::create_dir_all(&dir)?;
+    let mut lines = vec![];
+    unsafe {
+        let d: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL)?;
+        let ours = |i| -> Result<bool> {
+            let id = take_string(d.GetMonitorDevicePathAt(i)?);
+            Ok(crate::paths::within(Path::new(&take_string(d.GetWallpaper(&HSTRING::from(id))?)), &p.data))
+        };
+        if (0..d.GetMonitorDevicePathCount()?).any(|i| ours(i).unwrap_or(false)) {
+            return Ok(()); // the picture is already Deskslab's; what was there before that is on record
+        }
+        lines.push(format!("position\t{}", d.GetPosition()?.0));
+        lines.push(format!("colour\t{}", d.GetBackgroundColor()?.0));
+        for i in 0..d.GetMonitorDevicePathCount()? {
+            let Ok(id) = d.GetMonitorDevicePathAt(i) else { continue };
+            let Ok(pic) = d.GetWallpaper(PCWSTR(id.0)) else { continue };
+            let (id, pic) = (take_string(id), take_string(pic));
+            let mut copy = PathBuf::new();
+            if !pic.is_empty() {
+                let ext = Path::new(&pic).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or("jpg".into());
+                copy = dir.join(format!("picture-{i}.{ext}"));
+                if fs::copy(&pic, &copy).is_err() {
+                    copy = PathBuf::new();
+                }
+            }
+            lines.push(format!("screen\t{id}\t{pic}\t{}", copy.display()));
+        }
+    }
+    fs::write(dir.join("wallpaper.txt"), lines.join("\r\n"))?;
+    Ok(())
+}
+
+unsafe fn take_string(p: PWSTR) -> String {
+    let s = p.to_string().unwrap_or_default();
+    CoTaskMemFree(Some(p.0 as *const _));
+    s
+}
+
+/// Put the remembered desktop pictures back, unless the person has chosen another one since.
+pub fn restore_wallpaper() -> Result<()> {
+    let p = paths();
+    let Ok(text) = fs::read_to_string(p.data.join("before").join("wallpaper.txt")) else { return Ok(()) };
+    if p.sandbox {
+        return Ok(());
+    }
+    unsafe {
+        let d: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL)?;
+        for l in text.lines() {
+            match l.split('\t').collect::<Vec<_>>()[..] {
+                ["position", n] => {
+                    if let Ok(n) = n.parse() {
+                        let _ = d.SetPosition(DESKTOP_WALLPAPER_POSITION(n));
+                    }
+                }
+                ["colour", n] => {
+                    if let Ok(n) = n.parse() {
+                        let _ = d.SetBackgroundColor(COLORREF(n));
+                    }
+                }
+                ["screen", id, was, copy] => {
+                    let id = HSTRING::from(id);
+                    let now = d.GetWallpaper(&id).map(|p| take_string(p)).unwrap_or_default();
+                    if !now.is_empty() && !crate::paths::within(Path::new(&now), &p.data) {
+                        continue; // their own choice, made since: keep it
+                    }
+                    let own = Path::new(was);
+                    let transcoded = own.file_name().is_some_and(|n| n == "TranscodedWallpaper");
+                    let pic = if own.is_file() && !transcoded { own } else { Path::new(copy) };
+                    let _ = d.SetWallpaper(&id, &HSTRING::from(pic));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ starting and stopping
+
+/// Windows of a running Deskslab, with their process ids. The program file is checked, not just the window's name.
+fn running(class: PCWSTR) -> Vec<(HWND, u32)> {
+    let mut v = vec![];
+    let mut after = HWND::default();
+    while let Ok(h) = unsafe { FindWindowExW(None, after, class, None) } {
+        after = h;
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        let mine = shell::program_of(pid).is_some_and(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(EXE)));
+        if mine && pid != std::process::id() {
+            v.push((h, pid));
+        }
+    }
+    v
+}
+
+pub fn is_running(class: PCWSTR) -> bool {
+    !running(class).is_empty()
+}
+
+/// Close one part politely; if it does not listen within five seconds, end it.
+pub fn stop(class: PCWSTR) {
+    for (h, pid) in running(class) {
+        unsafe {
+            let p = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid);
+            let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
+            if let Ok(p) = p {
+                if WaitForSingleObject(p, 5000) != WAIT_OBJECT_0 {
+                    log::note("a part did not close by itself; ended it");
+                    let _ = TerminateProcess(p, 1);
+                    WaitForSingleObject(p, 2000);
+                }
+                let _ = CloseHandle(p);
+            }
+        }
+    }
+}
+
+fn spawn(exe: &Path, arg: &str) -> io::Result<()> {
+    let dir = exe.parent().unwrap_or(Path::new("."));
+    std::process::Command::new(exe).arg(arg).current_dir(dir).spawn().map(|_| ())
+}
+
+/// Was this process given administrator rights? Setup does not need them, and the parts should not inherit them.
+fn elevated() -> bool {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let (mut kind, mut n) = (TOKEN_ELEVATION_TYPE::default(), 0);
+        let size = std::mem::size_of::<TOKEN_ELEVATION_TYPE>() as u32;
+        let ok = GetTokenInformation(token, TokenElevationType, Some(&mut kind as *mut _ as *mut _), size, &mut n);
+        let _ = CloseHandle(token);
+        ok.is_ok() && kind == TokenElevationTypeFull
+    }
+}
+
+/// Start what is switched on through the sign-in task, which always runs with normal rights.
+fn start_as_user() -> Result<()> {
+    add_task(&paths().installed_exe())?;
+    unsafe {
+        let folder = task_folder()?;
+        folder.GetTask(&BSTR::from(TASK))?.Run(&VARIANT::default())?;
+        if !Settings::load().autostart {
+            folder.DeleteTask(&BSTR::from(TASK), 0)?;
+        }
+    }
+    Ok(())
+}
+
+/// Start one part from the installed program, and wait until it is there.
+pub fn start(class: PCWSTR) -> bool {
+    if is_running(class) {
+        return true;
+    }
+    let arg = if class == BAR_CLASS { "--bar" } else { "--wallpaper" };
+    if !elevated() || start_as_user().is_err() {
+        if let Err(e) = spawn(&paths().installed_exe(), arg) {
+            log::note(&format!("could not start {arg}: {e}"));
+            return false;
+        }
+    }
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(10) {
+        if is_running(class) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+/// The settings changed: the side bar and the wallpaper read them again.
+pub const WM_CHANGED: u32 = WM_APP + 1;
+
+pub fn changed(class: PCWSTR) {
+    for (h, _) in running(class) {
+        let _ = unsafe { PostMessageW(h, WM_CHANGED, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+/// `--start`, at sign-in: the wallpaper in a process of its own, the side bar in this one.
+pub fn start_all() -> Result<()> {
+    let set = Settings::load();
+    if !paths().is_installed() {
+        return Ok(());
+    }
+    sweep();
+    if set.wallpaper && !is_running(WALL_CLASS) {
+        if let Err(e) = spawn(&paths().installed_exe(), "--wallpaper") {
+            log::note(&format!("could not start the wallpaper: {e}"));
+        }
+    }
+    if set.bar {
+        crate::bar::main()?;
+    }
+    Ok(())
+}
+
+/// Switch the side bar or the wallpaper on or off, now and for later.
+pub fn switch(class: PCWSTR, on: bool) -> bool {
+    Settings::update(|s| *(if class == BAR_CLASS { &mut s.bar } else { &mut s.wallpaper }) = on);
+    if paths().sandbox {
+        return true;
+    }
+    if on {
+        if class == WALL_CLASS {
+            let _ = remember_wallpaper();
+        }
+        return start(class);
+    }
+    stop(class);
+    if class == WALL_CLASS {
+        if let Err(e) = restore_wallpaper() {
+            log::note(&format!("the old desktop picture could not be restored: {}", e.message()));
+        }
+    }
+    true
+}
+
+/// Open Deskslab's window, from the side bar.
+pub fn open_window(page: Option<&str>) {
+    let exe = std::env::current_exe().unwrap_or_else(|_| paths().installed_exe());
+    if let Err(e) = std::process::Command::new(exe).args(page).spawn() {
+        log::note(&format!("the window did not open: {e}"));
+    }
+}
+
+// ------------------------------------------------------------------ installing
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Step {
+    Program,
+    Folders,
+    Tidy,
+    Wallpaper,
+    Register,
+    Start,
+}
+
+impl Step {
+    pub fn label(self) -> &'static str {
+        match self {
+            Step::Program => "Copying the program",
+            Step::Folders => "Making your Workspace",
+            Step::Tidy => "Tidying the desktop",
+            Step::Wallpaper => "Drawing the wallpaper for your screen",
+            Step::Register => "Adding it to the Start menu",
+            Step::Start => "Starting it",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum State {
+    Waiting,
+    Working(usize, usize),
+    Done,
+    /// It went on without this step; the text says why.
+    Skipped,
+}
+
+pub struct Choices {
+    pub settings: Settings,
+    pub tidy: Option<(tidy::Plan, Vec<tidy::Kind>)>,
+}
+
+impl Choices {
+    pub fn steps(&self) -> Vec<Step> {
+        let mut v = vec![Step::Program, Step::Folders];
+        if self.tidy.is_some() {
+            v.push(Step::Tidy);
+        }
+        if self.settings.wallpaper {
+            v.push(Step::Wallpaper);
+        }
+        v.extend([Step::Register, Step::Start]);
+        v
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct Outcome {
+    pub report: tidy::Report,
+    pub workspace: PathBuf,
+    /// Things that did not work but did not stop the setup.
+    pub notes: Vec<String>,
+}
+
+/// Put a file in place, moving a running older one out of the way first (Windows allows renaming it, not replacing).
+fn place_program(from: &Path, to: &Path) -> io::Result<()> {
+    if same(from, to) {
+        return Ok(());
+    }
+    let bytes = fs::read(from)?;
+    let new = to.with_extension("new");
+    fs::write(&new, &bytes)?;
+    if fs::read(&new)? != bytes {
+        let _ = fs::remove_file(&new);
+        return Err(io::Error::other("the copy is not the same as the original"));
+    }
+    if to.exists() {
+        set_aside(to)?;
+    }
+    fs::rename(&new, to)
+}
+
+const ASIDE: &str = "deskslab-old-";
+
+/// Delete program files that were still running when they were set aside.
+fn sweep() {
+    for e in fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(ASIDE) && name.ends_with(".tmp") && e.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Move a program file that may be running to the Temp folder. The next start deletes it, or Windows does.
+fn set_aside(exe: &Path) -> io::Result<()> {
+    if fs::remove_file(exe).is_ok() {
+        return Ok(());
+    }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let name = format!("{ASIDE}{stamp}.tmp");
+    // Temp is nearly always on the same drive; if not, park it next to the program
+    fs::rename(exe, std::env::temp_dir().join(&name)).or_else(|_| fs::rename(exe, exe.with_file_name(&name)))
+}
+
+/// Set everything up. Only a missing program or Workspace is a failure; anything else is noted and passed over.
+pub fn install(c: &Choices, tell: &mut dyn FnMut(Step, State)) -> std::result::Result<Outcome, String> {
+    let p = paths();
+    let mut out = Outcome::default();
+    let mut settings = c.settings.clone();
+    let updating = p.is_installed();
+
+    tell(Step::Program, State::Working(0, 0));
+    sweep();
+    stop(BAR_CLASS);
+    stop(WALL_CLASS);
+    let me = std::env::current_exe().map_err(|e| format!("Windows would not say where this program is: {e}"))?;
+    let exe = p.installed_exe();
+    fs::create_dir_all(&p.install)
+        .and_then(|_| fs::create_dir_all(&p.data))
+        .and_then(|_| place_program(&me, &exe))
+        .map_err(|e| format!("Could not copy the program to {}: {e}", p.install.display()))?;
+    // a missing text file is no reason to stop
+    if let Err(e) = fs::write(p.install.join(guide::LEGAL_FILE), guide::LEGAL_TEXT.replace('\n', "\r\n")) {
+        log::note(&format!("the licence file could not be written: {e}"));
+    }
+    log::note(&format!("{} {}", if updating { "updating to" } else { "installing" }, env!("CARGO_PKG_VERSION")));
+    tell(Step::Program, State::Done);
+
+    tell(Step::Folders, State::Working(0, 0));
+    settings.workspace = tidy::choose_workspace(&p.desktop, &settings.workspace);
+    let made = tidy::make_workspace(&settings.workspace)
+        .map_err(|e| format!("Could not make the folder {}: {e}", settings.workspace.display()))?;
+    remember_folders(&made);
+    settings.save().map_err(|e| format!("Could not save the settings: {e}"))?;
+    out.workspace = settings.workspace.clone();
+    tell(Step::Folders, State::Done);
+
+    if let Some((plan, kinds)) = &c.tidy {
+        match tidy_now(plan, kinds, &settings.workspace, &mut |a, b| tell(Step::Tidy, State::Working(a, b))) {
+            Ok(r) => {
+                out.report = r;
+                tell(Step::Tidy, State::Done);
+            }
+            Err(e) => {
+                out.notes.push(format!("The desktop was not tidied: {e}"));
+                tell(Step::Tidy, State::Skipped);
+            }
+        }
+    }
+
+    if settings.wallpaper {
+        tell(Step::Wallpaper, State::Working(0, 0));
+        if let Err(e) = remember_wallpaper() {
+            log::note(&format!("the old desktop picture could not be read: {e}"));
+        }
+        match crate::wall::prepare(&settings.scene) {
+            Ok(()) => tell(Step::Wallpaper, State::Done),
+            Err(e) => {
+                out.notes.push(format!("The wallpaper could not be drawn: {}", e.message()));
+                tell(Step::Wallpaper, State::Skipped);
+            }
+        }
+    }
+
+    tell(Step::Register, State::Working(0, 0));
+    let shortcut = fs::create_dir_all(&p.start_menu).map_err(Error::from).and_then(|_| {
+        shell::create_shortcut(&p.start_menu.join("Deskslab.lnk"), &exe, "Side bar, wallpaper and desktop tidy-up")
+    });
+    let entry = register_app(&exe);
+    let auto = set_autostart(settings.autostart);
+    log::note(&format!("starts with Windows: {auto:?}"));
+    let mut fine = true;
+    for (r, what) in [
+        (shortcut, "The Start menu shortcut could not be made"),
+        (entry, "It could not be listed under Installed apps"),
+        (auto.map(|_| ()), "It could not be set to start with Windows"),
+    ] {
+        if let Err(e) = r {
+            out.notes.push(format!("{what}: {}", e.message()));
+            fine = false;
+        }
+    }
+    tell(Step::Register, if fine { State::Done } else { State::Skipped });
+
+    tell(Step::Start, State::Working(0, 0));
+    let mut ok = true;
+    if !p.sandbox {
+        for (on, class, what) in
+            [(settings.wallpaper, WALL_CLASS, "The wallpaper"), (settings.bar, BAR_CLASS, "The side bar")]
+        {
+            if on && !start(class) {
+                out.notes.push(format!("{what} did not start. The log file says why."));
+                ok = false;
+            }
+        }
+    }
+    tell(Step::Start, if ok { State::Done } else { State::Skipped });
+    out.notes.iter().for_each(|n| log::note(n));
+    log::note("setup finished");
+    Ok(out)
+}
+
+pub fn records() -> PathBuf {
+    paths().data.join("tidy")
+}
+
+pub fn tidy_now(
+    plan: &tidy::Plan,
+    kinds: &[tidy::Kind],
+    workspace: &Path,
+    progress: &mut dyn FnMut(usize, usize),
+) -> io::Result<tidy::Report> {
+    let p = paths();
+    let r = tidy::run(plan, &|k| kinds.contains(&k), &p.desktop, workspace, &records(), progress)?;
+    shell::refresh(&p.desktop);
+    note_report("tidied the desktop", &r);
+    Ok(r)
+}
+
+fn note_report(what: &str, r: &tidy::Report) {
+    log::note(&format!("{what}: {} moved, {} left", r.moved, r.left.len()));
+    r.left.iter().for_each(|s| log::note(&format!("  \"{}\" stayed: {}", s.name, s.why)));
+}
+
+/// Undo the latest tidy-up. `None` when there is nothing to undo.
+pub fn put_back(progress: &mut dyn FnMut(usize, usize)) -> Option<io::Result<tidy::Report>> {
+    let p = paths();
+    let rec = tidy::open_records(&records()).into_iter().next()?;
+    let r = tidy::undo(&rec, &p.desktop, progress);
+    shell::refresh(&p.desktop);
+    if let Ok(r) = &r {
+        note_report("put the desktop back", r);
+    }
+    Some(r)
+}
+
+fn made_list() -> PathBuf {
+    paths().data.join("folders.txt")
+}
+
+fn remember_folders(made: &[PathBuf]) {
+    let mut all = fs::read_to_string(made_list()).unwrap_or_default();
+    for d in made {
+        all += &format!("{}\r\n", d.display());
+    }
+    let _ = fs::write(made_list(), all);
+}
+
+// ------------------------------------------------------------------ removing
+
+/// Remove everything Deskslab added. The Workspace and the files in it stay; its own folders go only if empty.
+pub fn uninstall(put_files_back: bool, tell: &mut dyn FnMut(&str)) -> Vec<String> {
+    let p = paths();
+    let mut problems = vec![];
+    if put_files_back {
+        tell("Putting your files back");
+        while let Some(r) = put_back(&mut |_, _| {}) {
+            match r {
+                Ok(r) if r.left.is_empty() => continue,
+                Ok(r) => problems.extend(r.left.into_iter().map(|s| format!("{} stayed: {}", s.name, s.why))),
+                Err(e) => problems.push(format!("Some files could not be put back: {e}")),
+            }
+            break;
+        }
+    }
+    tell("Closing the side bar and wallpaper");
+    stop(BAR_CLASS);
+    stop(WALL_CLASS);
+    tell("Restoring your desktop picture");
+    if let Err(e) = restore_wallpaper() {
+        problems.push(format!("Your old desktop picture could not be restored: {}", e.message()));
+    }
+    tell("Removing the program");
+    let _ = set_autostart(false);
+    let _ = fs::remove_file(p.start_menu.join("Deskslab.lnk"));
+    unsafe {
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &registry_path(UNINSTALL));
+        if p.sandbox {
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(p.registry()));
+        }
+    }
+    let made = fs::read_to_string(made_list()).unwrap_or_default();
+    tidy::remove_if_empty(made.lines().map(PathBuf::from).collect());
+    // this includes the undo records: from here on, tidied files are simply files in the Workspace
+    if let Err(e) = remove_own_folder(&p.data) {
+        problems.push(format!("{} could not be removed: {e}", p.data.display()));
+    }
+    let exe = p.installed_exe();
+    if exe.exists() {
+        if let Err(e) = set_aside(&exe) {
+            problems.push(format!("{} could not be removed: {e}", exe.display()));
+        }
+    }
+    let _ = fs::remove_file(exe.with_extension("new"));
+    let _ = fs::remove_file(p.install.join(guide::LEGAL_FILE));
+    let _ = fs::remove_dir(&p.install);
+    problems
+}
+
+/// Delete one of Deskslab's own folders. The name is checked, and links are not followed.
+fn remove_own_folder(dir: &Path) -> io::Result<()> {
+    let ours = dir.is_absolute() && dir.file_name().is_some_and(|n| n == "Deskslab");
+    match fs::symlink_metadata(dir) {
+        Err(_) => Ok(()),
+        Ok(m) if !ours || m.file_type().is_symlink() => Err(io::Error::other("it is not Deskslab's own folder")),
+        Ok(_) => fs::remove_dir_all(dir),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_text_is_escaped() {
+        let x = task_xml(Path::new("C:\\Users\\R&D <x>\\Deskslab.exe"), "PC\\R&D");
+        assert!(x.contains("C:\\Users\\R&amp;D &lt;x&gt;\\Deskslab.exe"));
+        assert!(x.contains("<UserId>PC\\R&amp;D</UserId>"));
+        assert!(!x.contains("R&D"));
+    }
+
+    #[test]
+    fn only_its_own_folder_can_be_deleted() {
+        let d = std::env::temp_dir().join(format!("deskslab-own-{}", std::process::id()));
+        fs::create_dir_all(d.join("Deskslab")).unwrap();
+        assert!(remove_own_folder(&d).is_err());
+        assert!(d.is_dir());
+        remove_own_folder(&d.join("Deskslab")).unwrap();
+        assert!(!d.join("Deskslab").exists());
+        fs::remove_dir(&d).unwrap();
+    }
+}

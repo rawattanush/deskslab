@@ -1,0 +1,33 @@
+name: Something is wrong
+description: Deskslab does not do what it should
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: The [manual](https://github.com/rawattanush/deskslab/blob/main/docs/MANUAL.md#when-something-is-wrong) covers the usual cases. For a security hole, please use a [private report](https://github.com/rawattanush/deskslab/security/advisories/new) instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: Steps that make it happen again help most. Screenshots are welcome.
+    validations: { required: true }
+  - type: input
+    id: version
+    attributes:
+      label: Deskslab version
+      description: At the top of its window
+      placeholder: 1.0.0
+    validations: { required: true }
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      description: Press Win+R and type winver
+      placeholder: Windows 11, 25H2 (build 26200)
+    validations: { required: true }
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: From %LOCALAPPDATA%\Deskslab\deskslab.log. It can contain file names; remove what is private.
+      render: text

@@ -1,0 +1,12 @@
+# One self-contained exe, hardened:
+#   crt-static          no Visual C++ runtime to install
+#   control-flow-guard  indirect calls are checked at run time
+#   DEPENDENTLOADFLAG   system DLLs are loaded from System32 only, never from the folder the exe sits in
+#   CETCOMPAT           hardware shadow stacks on processors that have them
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+  "-C", "target-feature=+crt-static",
+  "-C", "control-flow-guard=yes",
+  "-C", "link-arg=/DEPENDENTLOADFLAG:0x800",
+  "-C", "link-arg=/CETCOMPAT",
+]

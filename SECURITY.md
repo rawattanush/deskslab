@@ -1,0 +1,39 @@
+# Security
+
+## Report a problem
+
+Please don't open a public issue for a security hole. Use
+[Report a vulnerability](https://github.com/rawattanush/deskslab/security/advisories/new) instead: only the maintainers
+see it. Say what you did, what happened, and which version and Windows build you use. You will get an answer as soon as
+possible, normally within a week, and credit in the release notes if you like.
+
+Only the latest release gets fixes. Research in good faith on your own PC is welcome; nobody will take legal steps against
+you for it.
+
+## What Deskslab can and can't do
+
+- It runs with your normal rights, never as administrator, and installs no driver or service.
+- It opens no network connections and contains no updater.
+- It never deletes your files. Undo records are checked, so an altered one can't move things out of the Workspace to
+  anywhere but the desktop.
+- Windows loads its libraries from `System32` only, so a planted DLL next to the download is ignored.
+- The program is built with control flow guard, shadow stacks and overflow checks, and has one dependency: Microsoft's
+  bindings to the Windows API.
+
+## Check your download
+
+Releases are built by [GitHub Actions](.github/workflows/release.yml) from the tagged source, never on somebody's own PC.
+Each release lists a SHA-256 checksum:
+
+```powershell
+Get-FileHash .\Deskslab.exe
+```
+
+With the [GitHub CLI](https://cli.github.com) you can also have GitHub prove where the file came from:
+
+```powershell
+gh attestation verify .\Deskslab.exe --repo rawattanush/deskslab
+```
+
+Deskslab.exe is not signed with a paid certificate, so Windows may warn about an unknown publisher. The
+[manual](docs/MANUAL.md#windows-protected-your-pc) explains what to do.
