@@ -1,0 +1,362 @@
+//! Small helpers around the Windows shell: shortcuts, opening things, running programs, folder listings.
+
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use windows::core::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::LibraryLoader::*;
+use windows::Win32::System::ProcessStatus::EnumProcesses;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+// ------------------------------------------------------------------ shortcuts
+
+fn from_wide(buf: &[u16]) -> String {
+    String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(buf.len())])
+}
+
+/// What a .lnk file points at. Never searches for a missing target and never shows anything.
+pub fn shortcut_target(path: &Path) -> Option<PathBuf> {
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        link.cast::<IPersistFile>().ok()?.Load(&HSTRING::from(path), STGM_READ).ok()?;
+        let mut buf = [0u16; 1024];
+        link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
+        Some(from_wide(&buf)).filter(|s| !s.is_empty()).map(PathBuf::from)
+    }
+}
+
+/// The targets of every shortcut in `dir`, and in folders below it down to `depth`.
+pub fn shortcut_targets(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            if depth > 0 {
+                shortcut_targets(&p, depth - 1, out);
+            }
+        } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
+            out.extend(shortcut_target(&p));
+        }
+    }
+}
+
+pub fn create_shortcut(at: &Path, target: &Path, about: &str) -> Result<()> {
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        link.SetPath(&HSTRING::from(target))?;
+        link.SetDescription(&HSTRING::from(about))?;
+        link.SetIconLocation(&HSTRING::from(target), 0)?;
+        if let Some(dir) = target.parent() {
+            link.SetWorkingDirectory(&HSTRING::from(dir))?;
+        }
+        link.cast::<IPersistFile>()?.Save(&HSTRING::from(at), TRUE)
+    }
+}
+
+// ------------------------------------------------------------------ programs
+
+pub fn program_of(pid: u32) -> Option<PathBuf> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut n = buf.len() as u32;
+        let r = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n);
+        let _ = CloseHandle(h);
+        r.ok()?;
+        Some(PathBuf::from(String::from_utf16_lossy(&buf[..n as usize])))
+    }
+}
+
+/// The exe of every program that is running now (as far as Windows lets us see).
+pub fn running_programs() -> Vec<PathBuf> {
+    let mut pids = vec![0u32; 8192];
+    let mut bytes = 0;
+    let size = (pids.len() * 4) as u32;
+    if unsafe { EnumProcesses(pids.as_mut_ptr(), size, &mut bytes) }.is_err() {
+        return vec![];
+    }
+    pids.truncate(bytes as usize / 4);
+    pids.into_iter().filter_map(program_of).collect()
+}
+
+// ------------------------------------------------------------------ opening things
+
+fn execute(file: &Path, args: &str, dir: &Path) {
+    unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            w!("open"),
+            &HSTRING::from(file),
+            &HSTRING::from(args),
+            &HSTRING::from(dir),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+/// Open a file or folder as a double-click in File Explorer would.
+pub fn open(path: &Path) {
+    execute(path, "", path.parent().unwrap_or(Path::new("")));
+}
+
+/// Show a file in its folder, selected.
+pub fn reveal(path: &Path) {
+    execute(&crate::paths::explorer(), &format!("/select,\"{}\"", path.display()), Path::new(""));
+}
+
+/// Tell Explorer that a folder's contents changed.
+pub fn refresh(dir: &Path) {
+    unsafe {
+        SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, Some(HSTRING::from(dir).as_ptr() as _), None)
+    };
+}
+
+/// Let the person choose a picture. `None` when they change their mind.
+pub fn pick_picture(owner: HWND) -> Option<PathBuf> {
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    unsafe {
+        let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let pictures = w!("*.jpg;*.jpeg;*.png;*.bmp;*.webp;*.tif;*.tiff;*.heic;*.avif");
+        let _ = d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("Pictures"), pszSpec: pictures }]);
+        let _ = d.SetTitle(w!("Choose a picture for the wallpaper"));
+        d.Show(owner).ok()?;
+        let p = d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s.map(PathBuf::from)
+    }
+}
+
+pub fn bring_to_front(h: HWND) {
+    unsafe {
+        let fg = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        let me = GetCurrentThreadId();
+        let attach = fg != 0 && fg != me;
+        if attach {
+            let _ = AttachThreadInput(fg, me, true);
+        }
+        let _ = BringWindowToTop(h);
+        let _ = SetForegroundWindow(h);
+        if attach {
+            let _ = AttachThreadInput(fg, me, false);
+        }
+    }
+}
+
+// ------------------------------------------------------------------ the screen and the mouse
+
+/// Set from the shell's ABN_FULLSCREENAPP message.
+pub static FULLSCREEN: AtomicBool = AtomicBool::new(false);
+
+pub fn shell_fullscreen() -> bool {
+    FULLSCREEN.load(Ordering::Relaxed)
+}
+
+/// A game or a presentation owns the screen (or has hidden the mouse pointer).
+pub fn game_running() -> bool {
+    unsafe {
+        if matches!(SHQueryUserNotificationState(), Ok(q) if q == QUNS_RUNNING_D3D_FULL_SCREEN || q == QUNS_PRESENTATION_MODE)
+        {
+            return true;
+        }
+        let mut ci = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
+        GetCursorInfo(&mut ci).is_ok() && ci.flags.0 == 0
+    }
+}
+
+pub fn screen() -> (i32, i32) {
+    unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
+}
+
+/// The part of the main screen the taskbar leaves free.
+pub fn work_area() -> RECT {
+    let mut r = RECT::default();
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut r as *mut _ as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    if ok.is_err() || r.bottom <= r.top || r.right <= r.left {
+        let (w, h) = screen();
+        return RECT { left: 0, top: 0, right: w, bottom: h };
+    }
+    r
+}
+
+pub fn cursor() -> POINT {
+    let mut p = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut p);
+    }
+    p
+}
+
+pub fn mouse_down() -> bool {
+    [VK_LBUTTON, VK_RBUTTON].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } as u16 & 0x8000 != 0)
+}
+
+// ------------------------------------------------------------------ folders
+
+pub struct Entry {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+}
+
+/// What is in a folder: folders first, then files; hidden and system things left out.
+pub fn list(dir: &Path, cap: usize) -> Vec<Entry> {
+    use std::os::windows::fs::MetadataExt;
+    let mut v: Vec<Entry> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let md = e.metadata().ok()?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            let shown = md.file_attributes() & 0x6 == 0 && !name.eq_ignore_ascii_case("desktop.ini");
+            shown.then(|| Entry { name, path: e.path(), is_dir: md.is_dir() })
+        })
+        .collect();
+    v.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
+    v.truncate(cap);
+    v
+}
+
+pub fn name_without_ext(p: &str) -> &str {
+    p.rsplit_once('.').map_or(p, |(s, _)| s)
+}
+
+/// One thing the side bar's search can find.
+pub struct Found {
+    pub name: String,
+    pub key: String,
+    pub path: PathBuf,
+    /// Where it is, in words: `App`, or the folders above it.
+    pub place: String,
+    pub is_app: bool,
+    pub is_dir: bool,
+    pub depth: u8,
+}
+
+const MAX_FOUND: usize = 30_000;
+/// Folders full of generated files: nobody searches these by name.
+const SKIP: [&str; 14] = [
+    "node_modules",
+    ".git",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    ".idea",
+    ".vscode",
+    ".cache",
+    ".gradle",
+    "obj",
+];
+
+fn walk(root: &Path, dir: &Path, depth: u8, out: &mut Vec<Found>) {
+    let place = match dir.strip_prefix(root) {
+        Ok(r) if r.as_os_str().is_empty() => "Workspace".to_string(),
+        Ok(r) => r.to_string_lossy().replace('\\', "  \u{203A}  "),
+        Err(_) => return,
+    };
+    for e in list(dir, 5000) {
+        if out.len() >= MAX_FOUND {
+            return;
+        }
+        if e.is_dir && SKIP.iter().any(|s| s.eq_ignore_ascii_case(&e.name)) {
+            continue;
+        }
+        let link = std::fs::symlink_metadata(&e.path).is_ok_and(|m| m.file_type().is_symlink());
+        let below = (e.is_dir && depth < 5 && !link).then(|| e.path.clone());
+        out.push(Found {
+            key: format!("{} {place}", e.name).to_lowercase(),
+            name: e.name,
+            path: e.path,
+            place: place.clone(),
+            is_app: false,
+            is_dir: e.is_dir,
+            depth,
+        });
+        if let Some(d) = below {
+            walk(root, &d, depth + 1, out);
+        }
+    }
+}
+
+fn apps(dir: &Path, depth: u8, out: &mut Vec<Found>) {
+    for e in list(dir, 2000) {
+        if e.is_dir {
+            if depth < 4 {
+                apps(&e.path, depth + 1, out);
+            }
+            continue;
+        }
+        let ext = e.path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if !matches!(ext.as_str(), "lnk" | "url" | "appref-ms") {
+            continue;
+        }
+        let name = name_without_ext(&e.name).to_string();
+        let key = name.to_lowercase();
+        if key.contains("uninstall") || out.iter().any(|f| f.key == key) {
+            continue;
+        }
+        out.push(Found { name, key, path: e.path, place: "App".into(), is_app: true, is_dir: false, depth: 0 });
+    }
+}
+
+/// Read the names of apps and of everything in the Workspace.
+pub fn build_index_now(target: &Mutex<Vec<Found>>, workspace: &Path) {
+    let p = crate::paths::paths();
+    let mut v = vec![];
+    for d in [&workspace.join("Shortcuts"), &p.start_menu, &p.common_start_menu] {
+        apps(d, 0, &mut v);
+    }
+    walk(workspace, workspace, 0, &mut v);
+    if let Ok(mut t) = target.lock() {
+        *t = v;
+    }
+}
+
+pub fn build_index(target: Arc<Mutex<Vec<Found>>>, workspace: PathBuf) {
+    std::thread::spawn(move || build_index_now(&target, &workspace));
+}
+
+/// Run something that needs COM on a thread of its own.
+pub fn com<R>(f: impl FnOnce() -> R) -> R {
+    unsafe {
+        let ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let r = f();
+        if ok {
+            CoUninitialize();
+        }
+        r
+    }
+}
+
+/// Dark context menus where Windows is in dark mode. The two functions have numbers instead of names; when a Windows
+/// version lacks them, menus stay light.
+pub fn dark_menus() {
+    unsafe {
+        let Ok(ux) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else { return };
+        if let Some(f) = GetProcAddress(ux, PCSTR(135 as *const u8)) {
+            let set_mode: extern "system" fn(i32) -> i32 = std::mem::transmute(f);
+            set_mode(1);
+        }
+        if let Some(f) = GetProcAddress(ux, PCSTR(136 as *const u8)) {
+            let apply: extern "system" fn() = std::mem::transmute(f);
+            apply();
+        }
+    }
+}

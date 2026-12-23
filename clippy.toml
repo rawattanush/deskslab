@@ -1,0 +1,2 @@
+# Drawing helpers take a position, a state and a label each; bundling those into structs would only hide them.
+too-many-arguments-threshold = 10

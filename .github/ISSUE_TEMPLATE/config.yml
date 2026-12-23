@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Manual
+    url: https://github.com/rawattanush/deskslab/blob/main/docs/MANUAL.md
+    about: How everything works, and what to do when it doesn't
+  - name: Security hole
+    url: https://github.com/rawattanush/deskslab/security/advisories/new
+    about: Report it privately
