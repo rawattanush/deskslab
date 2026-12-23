@@ -18,7 +18,7 @@ path = "src/main.rs"
 
 # The only dependency: Microsoft's own bindings to the Windows API.
 [dependencies.windows]
-version = "0.58"
+version = "0.101"
 features = [
   "Foundation_Numerics",
   "Win32_Foundation",
