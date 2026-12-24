@@ -11,7 +11,7 @@ count. Where the two differ, the documents win. It is not legal advice.
 | Who pays if something breaks? | You use it at your own risk. As far as the law allows, the authors are not liable for damage to property, PCs, files, work or anything else. | [DISCLAIMER.md](../DISCLAIMER.md) |
 | What does it know about me? | Nothing. The update notice asks GitHub for the latest version number, and you can switch it off. | [PRIVACY.md](../PRIVACY.md) |
 | Whose code is inside? | Ours, Microsoft's Windows bindings and the Rust standard library, all open source. | [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md) |
-| Are the wallpapers covered too? | Four are. The twelve picture scenes are **not** under the MIT licence. | [Pictures](../assets/scenes/README.md) |
+| Are the wallpapers covered too? | Four are. The fifteen picture scenes are **not** under the MIT licence. | [Pictures](../assets/scenes/README.md) |
 | What if I contribute? | You keep your copyright and share your work under the same MIT licence. | [CONTRIBUTING.md](../CONTRIBUTING.md) |
 | How do people treat each other here? | With respect. | [CODE_OF_CONDUCT.md](../CODE_OF_CONDUCT.md) |
 | I found a security hole. | Report it privately, please. | [SECURITY.md](../SECURITY.md) |

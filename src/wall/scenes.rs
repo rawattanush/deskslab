@@ -63,7 +63,7 @@ macro_rules! made {
 
 pub const HORIZON: &str = "horizon";
 
-pub static BUILT_IN: [BuiltIn; 16] = [
+pub static BUILT_IN: [BuiltIn; 19] = [
     drawn!("horizon", "HORIZON", [[7, 6, 6], [24, 21, 19], [252, 239, 220], [255, 156, 66], [168, 74, 26]]),
     drawn!("aurora", "AURORA", [[4, 9, 13], [14, 28, 34], [232, 248, 242], [92, 232, 158], [44, 96, 128]]),
     drawn!("rain", "NIGHT RAIN", [[8, 9, 14], [25, 28, 40], [246, 238, 228], [255, 170, 84], [150, 46, 52]]),
@@ -96,6 +96,24 @@ pub static BUILT_IN: [BuiltIn; 16] = [
         "lowtide",
         "LOW TIDE",
         [[6, 22, 26], [18, 50, 56], [252, 244, 230], [255, 186, 134], [28, 140, 144]],
+        ["1.jpg" + "1-alpha.png", "2.png", "3.png"]
+    ),
+    made!(
+        "jungle",
+        "JUNGLE",
+        [[7, 18, 11], [24, 48, 33], [240, 247, 230], [159, 235, 52], [22, 107, 60]],
+        ["1.jpg" + "1-alpha.png", "2.jpg", "3.png", "4.png"]
+    ),
+    made!(
+        "countryside",
+        "COUNTRYSIDE",
+        [[7, 15, 18], [24, 43, 48], [230, 239, 247], [53, 145, 239], [126, 148, 30]],
+        ["1.jpg" + "1-alpha.png", "2.jpg", "3.jpg" + "3-alpha.png", "4.png"]
+    ),
+    made!(
+        "dreamyboat",
+        "DREAMY BOAT",
+        [[7, 13, 18], [24, 37, 48], [230, 241, 247], [242, 190, 92], [36, 98, 148]],
         ["1.png", "2.png"]
     ),
     made!(

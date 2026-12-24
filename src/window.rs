@@ -793,10 +793,10 @@ impl Win {
     fn tiles(&mut self, y: f32, on: bool) {
         let s = self.s;
         let own = self.page == Page::Home;
-        let shown = self.scenes.len().min(if own { 23 } else { 16 });
+        let shown = self.scenes.len().min(if own { 29 } else { 20 });
         for i in 0..shown + own as usize {
-            let (x, y) = (LEFT + (i % 8) as f32 * 68.0, y + (i / 8) as f32 * 45.0);
-            let r = self.r(x, y, x + 61.0, y + 38.0);
+            let (x, y) = (LEFT + (i % 10) as f32 * 54.5, y + (i / 10) as f32 * 41.0);
+            let r = self.r(x, y, x + 49.5, y + 34.0);
             if i == shown {
                 let hot = self.spot(r, Id::Add);
                 let c = paper(if hot { 0.95 } else { 0.5 });

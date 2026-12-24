@@ -24,6 +24,16 @@ float3 picc(float2 p) { return sharp(M0, p).rgb; }
 float3 pic(float2 p) { return map.x < 0.999 ? picc(p) : M0.SampleLevel(S, p / isz, 0).rgb; }
 
 float fbm(float2 p) { return fbm(p, 4); }
+
+// For motion that repeats exactly every 3600 s. The clock starts again every 7200 s, and with these nothing jumps then.
+// Noise that repeats every 64 cells: move it by whole multiples of ST per second.
+static const float ST = 64.0 / 3600;
+float lnoise(float2 p) {
+    float2 i = floor(p), f = p - i; f = f * f * f * (f * (f * 6 - 15) + 10); float2 a = i - 64 * floor(i / 64), b = a + 1; b -= 64 * step(64, b);
+    return lerp(lerp(hash(a), hash(float2(b.x, a.y)), f.x), lerp(hash(float2(a.x, b.y)), hash(b), f.x), f.y);
+}
+float osc(float n, float ph) { return sin(TAU * frac(t * n / 3600) + ph); } // a swing that comes n times an hour; n is a whole number
+
 // the web of light that waves throw on what is under them: thin bright lines, 0..1
 float caustic(float2 p, float speed) {
     float2 q = mul(float2x2(0.8, 0.6, -0.6, 0.8), p), r = mul(float2x2(0.35, -0.94, 0.94, 0.35), p);

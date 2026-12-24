@@ -101,7 +101,8 @@ moment longer.
 
 ## Wallpapers
 
-Click a small picture at the bottom of the side bar, or in Deskslab's window. The side bar changes its colours to match.
+Nineteen come with Deskslab. Click a small picture at the bottom of the side bar, or in Deskslab's window. The side bar
+changes its colours to match.
 
 **Your own pictures:** click **+** and choose one. Deskslab keeps a copy cropped to your screen. The picture itself is never
 changed; if it has small lights in a dark scene, they glow gently, and otherwise it is still. Right-click its tile to take
