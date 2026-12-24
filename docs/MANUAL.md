@@ -16,7 +16,9 @@
 2. Choose the parts you want. All of them can be switched on and off later.
 3. Under **Tidy my desktop**, the light chips are the kinds of files that will move. Click one to leave it out.
    **See every file** shows the complete list, with the reason for everything that stays.
-4. Press **Set up**. It takes a few seconds.
+4. **Hide desktop icons** leaves nothing but the wallpaper on the desktop. Nothing is moved or deleted by it: everything is
+   still there, under **Desktop** in the side bar. Untick it if you'd rather see the icons.
+5. Press **Set up**. It takes a few seconds.
 
 ![The setup page](setup.jpg)
 
@@ -69,18 +71,25 @@ Rename or add folders as you like. The side bar shows whatever is there; a numbe
 | open a folder in Explorer | right-click it, or click the small arrow that appears on it |
 | show a file in Explorer | right-click it |
 | open **This PC** or the **Recycle Bin** | click it, below your folders |
+| see what is new | look for the dot beside a folder; it goes once you have opened that folder here |
 | put something in a folder | drag it to the left edge of the screen, wait for the bar, and drop it on the folder |
 | tidy the desktop at once | click **Tidy the desktop**; **Undo** appears next to it for 20 seconds |
+| see what stayed on the desktop, and why | click the line that appears there after tidying |
 | see how busy the PC is | look at the numbers under the date: processor, graphics chip, memory, battery |
 | see which programs use most | click a number; click it again to close the list |
 | open Task Manager | right-click the numbers |
 | search | click the magnifier and type; `↑` `↓` choose, `Enter` opens, `Esc` clears |
 | keep it on screen | right-click the top and choose **Keep the bar visible** |
+| show or hide the desktop icons | right-click the top and choose **Show desktop icons** |
 | open settings | right-click the top and choose **Settings** |
 | close it until you sign in again | right-click the top and choose **Close until next sign-in** |
 
 What you drop is moved, not copied, and only within one drive: use Explorer for a USB stick or another disk. With `Ctrl` held
 down, or from a program that only gives out copies, nothing happens.
+
+**With the desktop icons hidden** you can still make a new folder or save a file on the desktop. It gets a dot and is under
+**Desktop** in the side bar; right-click **Desktop** there to work with it in Explorer. The icons come back by themselves
+while the side bar is switched off, or closed until you sign in again.
 
 **The numbers** are new every second and turn to the bar's colour from 90 %, the battery from 20 % down. A battery or
 graphics chip that the PC does not have is left out. Several processes of one program count together. Task Manager can
@@ -113,6 +122,8 @@ switch on **Keep it tidy**.
 - A new folder waits until it has a name and something in it. `New folder` stays where it is.
 - What is on the desktop when you switch it on stays there. So does anything you put back, or bring back from the Workspace.
 - It pauses during games and presentations, and needs the side bar to be on.
+
+- Where it has put something, the side bar shows a dot.
 
 **What stays, always:** programs and what belongs to them, files a program is using, unfinished downloads, things a shortcut
 or the system points to, keys and password files, virtual disks and databases, links, and hidden files. They could stop
@@ -154,7 +165,7 @@ message, an advert or another site.
 
 **Remove:** open Deskslab and choose **Remove Deskslab**, or use Installed apps in Windows. Tick **Put my files back first**
 if you want the desktop as it was. Otherwise the Workspace simply stays, with your files in it. Your old desktop picture
-comes back, unless you have chosen another one since.
+comes back, unless you have chosen another one since, and so do the desktop icons if Deskslab has hidden them.
 
 One file, `deskslab-old-….tmp`, can remain in your Temp folder, because a program can't delete itself while it runs.
 Windows cleans it up in time, or you can delete it.
@@ -166,6 +177,15 @@ Neither. They move to another folder on the same drive.
 
 **Does it sort new files by itself?**
 Only if you switch on [Keep it tidy](#tidying-the-desktop). It is off to begin with.
+
+**Where are my desktop icons?**
+Hidden, not gone. They are under **Desktop** in the side bar, and in Explorer. To have them back on the desktop, right-click
+the top of the side bar and choose **Show desktop icons**, or right-click the desktop itself and choose **View → Show desktop
+icons**. Deskslab doesn't hide them again after that.
+
+**Why are This PC and the Recycle Bin still on the desktop after tidying?**
+They are not files but part of Windows, so they can't be moved. The side bar has both; **Hide desktop icons** takes them out
+of sight.
 
 **Does it slow my PC down, or drain the battery?**
 Hardly. While the desktop is in view it uses 0 to 2 % of one processor core and a few per cent of the graphics chip. As soon
@@ -199,7 +219,7 @@ You use it [at your own risk](../DISCLAIMER.md), like most free software. Keep a
 | The side bar does not come | Open Deskslab from the Start menu and switch **Side bar** off and on. In a full-screen game it stays away on purpose. |
 | The wallpaper does not move | Some motion is slow, or comes now and then. Look at the desktop with no window maximised, and check that battery saver is off. The log says if the graphics chip is too slow. |
 | It does not start with Windows | Switch **Start with Windows** off and on. Some company PCs forbid it. |
-| A file did not move | It was probably open. Close the program and tidy again. The page says which file and why. |
+| A file or folder did not move | After tidying, click the line in the side bar: it says why. If something in it is open, close editors and terminals, or restart the PC, and tidy again. |
 | Something in OneDrive did not move | Wait until OneDrive has finished syncing, then try again. |
 | An antivirus complains | [Check the file](../SECURITY.md#check-your-download). If it is genuine, please [report it](https://github.com/rawattanush/deskslab/issues) with the name of the antivirus. |
 | Anything else | [Report it](https://github.com/rawattanush/deskslab/issues) and attach `deskslab.log` from `%LOCALAPPDATA%\Deskslab`. It can contain file names, so look through it first. |
@@ -209,7 +229,8 @@ You use it [at your own risk](../DISCLAIMER.md), like most free software. Keep a
 | Command | What it does |
 |---|---|
 | `Deskslab.exe --install --quiet` | sets up for the current user and tidies the desktop; an update leaves the desktop alone |
-| `Deskslab.exe --install --quiet --no-tidy` | sets up and leaves the desktop alone |
+| `Deskslab.exe --install --quiet --no-tidy` | sets up and leaves the files on the desktop |
+| `Deskslab.exe --install --quiet --keep-icons` | sets up and leaves the desktop icons in sight |
 | `Deskslab.exe --tidy --quiet` | tidies |
 | `Deskslab.exe --undo --quiet` | puts the latest tidied files back |
 | `Deskslab.exe --uninstall --quiet` | removes it; add `--files-back` to undo tidying first |
@@ -222,4 +243,4 @@ the top of [`src/main.rs`](../src/main.rs).
 
 **What it changes on a PC, in full:** the two folders under `%LOCALAPPDATA%`, the Workspace, a Start menu shortcut, a sign-in
 task called `Deskslab` (or an entry in the user's `Run` key where tasks are not allowed), an entry under Installed apps, and
-the desktop picture. All for one user; nothing needs administrator rights.
+the desktop picture, and whether the desktop icons are shown. All for one user; nothing needs administrator rights.

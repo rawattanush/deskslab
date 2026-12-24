@@ -59,6 +59,7 @@ enum Id {
     Auto,
     Updates,
     Keep,
+    Icons,
     GetUpdate,
     AskNow,
     Pin,
@@ -92,6 +93,8 @@ enum News {
     Removed(Vec<String>),
     Picture(std::result::Result<String, String>),
     Switched(bool),
+    /// The desktop icons were shown or hidden. Did it work?
+    Icons(bool),
     /// GitHub was asked for the latest version. Did it answer?
     Asked(bool),
 }
@@ -167,6 +170,9 @@ struct Win {
     can_put_back: bool,
     plan: Option<Plan>,
     tidy: bool,
+    /// Hide the desktop icons? And are they hidden now?
+    hide: bool,
+    hidden: bool,
     kinds: Vec<Kind>,
     scenes: Vec<Scene>,
     scene: usize,
@@ -213,6 +219,7 @@ impl Win {
         set_colours(scenes[scene].pal);
         let installed = paths().is_installed();
         let kinds = set.kinds();
+        let hidden = setup::icons_hidden();
         Ok(Self {
             hwnd,
             surf: Surface::new(g, hwnd, (SIZE.0 * s).round() as i32, (SIZE.1 * s).round() as i32)?,
@@ -230,6 +237,8 @@ impl Win {
             can_put_back: !tidy::open_records(&setup::records()).is_empty(),
             plan: None,
             tidy: !installed,
+            hide: !installed || hidden,
+            hidden,
             kinds,
             scenes,
             scene,
@@ -295,7 +304,8 @@ impl Win {
     fn set_up(&mut self) {
         let tidy = self.plan.clone().filter(|_| self.tidy && self.chosen() > 0).map(|p| (p, self.kinds.clone()));
         self.set.scene = self.scenes[self.scene].key.clone();
-        let choices = Choices { settings: self.set.clone(), tidy };
+        let hide_icons = (self.set.bar && self.hide != self.hidden).then_some(self.hide);
+        let choices = Choices { settings: self.set.clone(), tidy, hide_icons };
         self.steps = choices.steps().into_iter().map(|s| (s.label().into(), State::Working(0, 0))).collect();
         self.go(Page::Working);
         self.steps.iter_mut().skip(1).for_each(|s| s.1 = State::Waiting);
@@ -418,6 +428,12 @@ impl Win {
                     self.asked = if ok { Asked::Answered } else { Asked::Silent };
                     (self.newer, self.unanswered) = (update::news(), update::unanswered());
                 }
+                News::Icons(ok) => {
+                    self.finished();
+                    if !ok {
+                        self.notice = format!("Windows did not do that. {}", setup::ICONS_BY_HAND);
+                    }
+                }
                 News::Switched(ok) => {
                     self.finished();
                     if !ok {
@@ -433,6 +449,10 @@ impl Win {
         self.installed = paths().is_installed();
         self.can_put_back = !tidy::open_records(&setup::records()).is_empty();
         self.set = if self.installed { Settings::load() } else { self.set.clone() };
+        if self.installed && self.page != Page::Setup {
+            self.hidden = setup::icons_hidden();
+            self.hide = self.hidden;
+        }
         (self.newer, self.unanswered) = (update::news(), update::unanswered());
         if self.closing {
             unsafe { PostQuitMessage(0) };
@@ -483,15 +503,14 @@ impl Win {
         let live = self.page == Page::Home;
         match id {
             Id::Bar | Id::Wall => {
-                let class = if id == Id::Bar { setup::BAR_CLASS } else { setup::WALL_CLASS };
-                let on = if id == Id::Bar { &mut self.set.bar } else { &mut self.set.wallpaper };
+                let (part, on) = match id {
+                    Id::Bar => (setup::Part::Bar, &mut self.set.bar),
+                    _ => (setup::Part::Wall, &mut self.set.wallpaper),
+                };
                 *on = !*on;
-                let (on, bar) = (*on, class == setup::BAR_CLASS);
+                let on = *on;
                 if live {
-                    self.work(move |post| {
-                        let class = if bar { setup::BAR_CLASS } else { setup::WALL_CLASS };
-                        post.send(News::Switched(setup::switch(class, on)));
-                    });
+                    self.work(move |post| post.send(News::Switched(setup::switch(part, on))));
                 }
             }
             Id::Auto => {
@@ -526,6 +545,14 @@ impl Win {
                     setup::changed(setup::BAR_CLASS);
                 }
                 self.set.auto = on;
+            }
+            Id::Icons if !self.hides() && !self.set.bar => {} // nothing would show what is on the desktop then
+            Id::Icons => {
+                self.hide = !self.hides();
+                if live {
+                    let show = !self.hide;
+                    self.work(move |post| post.send(News::Icons(setup::show_icons(show))));
+                }
             }
             Id::GetUpdate => shell::browse(update::PAGE),
             Id::AskNow => {
@@ -683,12 +710,18 @@ impl Win {
         self.switch_in(g, half + 12.0, RIGHT, y, Id::Updates, updates, "UPDATE NOTICE", about);
     }
 
-    fn keep_tidy(&mut self, g: &Gfx, y: f32) {
-        let about = match (self.set.auto, self.set.bar) {
-            (true, false) => "Only works while the side bar is on",
-            _ => "New things go into the Workspace once left alone for 10 minutes",
-        };
-        self.switch(g, y, Id::Keep, self.set.auto, "KEEP IT TIDY", about);
+    /// Are the desktop icons hidden, or going to be? Not without the side bar, unless they already are.
+    fn hides(&self) -> bool {
+        self.hide && (self.set.bar || self.hidden)
+    }
+
+    /// Two that need the side bar.
+    fn tidy_and_icons(&mut self, g: &Gfx, y: f32) {
+        let (keep, hide, half) = (self.set.auto, self.hides(), (LEFT + RIGHT) / 2.0);
+        let about = |text| if self.set.bar { text } else { "Needs the side bar" };
+        let (a, b) = (about("Tidies new things after 10 minutes"), about("The side bar shows them instead"));
+        self.switch_in(g, LEFT, half - 8.0, y, Id::Keep, keep, "KEEP IT TIDY", a);
+        self.switch_in(g, half + 12.0, RIGHT, y, Id::Icons, hide, "HIDE DESKTOP ICONS", b);
     }
 
     /// The side bar, and something about as short next to it.
@@ -909,7 +942,7 @@ impl Win {
             Some(_) => (true, format!("{} into {}", plural(n, "item moves", "items move"), short(&self.workspace()))),
         };
         self.switch(g, 292.0, Id::Tidy, self.tidy && total != Some(0), "TIDY MY DESKTOP", &about);
-        self.keep_tidy(g, 340.0);
+        self.tidy_and_icons(g, 340.0);
         let (mut x, mut y) = (LEFT, 402.0);
         if total.unwrap_or(0) > 0 {
             y = 394.0 + self.chips(g, 394.0, on) + 8.0;
@@ -1042,6 +1075,9 @@ impl Win {
         if self.set.bar {
             y = self.say(g, y, "Push the mouse against the left edge of the screen to open the side bar. It has your folders, search and the wallpapers.", 0.88) + 12.0;
         }
+        if self.hides() {
+            y = self.say(g, y, "The desktop icons are hidden. Everything is under Desktop in the side bar, and a dot shows what is new. To have them back, right-click the top of the side bar.", 0.88) + 12.0;
+        }
         if self.outcome.report.moved > 0 {
             let n = plural(self.outcome.report.moved, "item is", "items are");
             y = self.say(g, y, &format!("{n} now in {}", self.outcome.workspace.display()), 0.88) + 12.0;
@@ -1096,7 +1132,7 @@ impl Win {
             self.surf.text(g, &label, &self.font.tag, r, paper(0.5), 1.6 * self.s);
         }
         self.bar_and(g, 100.0, Id::Pin, self.set.pinned, "KEEP IT VISIBLE", "Otherwise it slides away");
-        self.keep_tidy(g, 146.0);
+        self.tidy_and_icons(g, 146.0);
         self.start_and_updates(g, 192.0);
         let wall = self.set.wallpaper;
         self.switch(g, 238.0, Id::Wall, wall, "LIVE WALLPAPER", "Moves only while you can see the desktop");
@@ -1124,7 +1160,7 @@ impl Win {
 
     fn remove_page(&mut self, g: &Gfx) {
         self.heading(g, "UNINSTALL", "REMOVE DESKSLAB");
-        let y = self.say(g, 112.0, "The side bar, the live wallpaper, the settings and the program itself will be removed, and your old desktop picture comes back.", 0.88);
+        let y = self.say(g, 112.0, "The side bar, the live wallpaper, the settings and the program itself will be removed. Your old desktop picture comes back, and so do the desktop icons if Deskslab has hidden them.", 0.88);
         let text = format!("Your Workspace and everything in it stay: {}", short(&self.set.workspace));
         let y = self.say(g, y + 12.0, &text, 0.88);
         if self.can_put_back {
@@ -1589,7 +1625,7 @@ pub fn shot(page: &str, s: f32) -> Result<crate::wall::image::Img> {
     w.tab = ["guide", "guide-use", "guide-questions", "guide-legal"].iter().position(|t| *t == page).unwrap_or(0);
     match which {
         Page::Working => {
-            let c = Choices { settings: w.set.clone(), tidy: w.plan.clone().map(|p| (p, vec![])) };
+            let c = Choices { settings: w.set.clone(), tidy: w.plan.clone().map(|p| (p, vec![])), hide_icons: None };
             let state = [State::Done, State::Done, State::Working(14, 23)];
             let at = |i: usize| state.get(i).copied().unwrap_or(State::Waiting);
             w.steps = c.steps().iter().enumerate().map(|(i, x)| (x.label().to_string(), at(i))).collect();

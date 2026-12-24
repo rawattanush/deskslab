@@ -40,6 +40,8 @@ request.
 | `src/tidy.rs` | sorting the desktop, and undoing it |
 | `src/auto.rs` | keeping it tidy: which new things move by themselves, and when |
 | `src/drop.rs` | dragging things onto the side bar |
+| `src/arrivals.rs` | what is new and gets a dot |
+| `src/usage.rs` | how busy the PC is |
 | `src/setup.rs` | installing, starting and removing |
 | `src/update.rs` | the update notice, the only part that goes online |
 | `src/wall/` | the live wallpaper; its scenes are in `scenes.rs`, `shaders/` and `assets/scenes/` |

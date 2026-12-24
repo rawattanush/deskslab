@@ -12,7 +12,7 @@
 use crate::paths::paths;
 use crate::settings::Settings;
 use crate::tidy::{self, HIDDEN_OR_SYSTEM};
-use crate::{log, setup, shell};
+use crate::{arrivals, log, setup, shell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, Read};
@@ -128,7 +128,7 @@ impl Memory {
     }
 }
 
-fn desktops() -> [&'static Path; 2] {
+pub fn desktops() -> [&'static Path; 2] {
     [&paths().desktop, &paths().public_desktop]
 }
 
@@ -191,18 +191,18 @@ impl Sight {
     }
 }
 
-struct Entry {
+pub struct Entry {
     name: String,
-    path: PathBuf,
+    pub path: PathBuf,
     /// It is on the desktop that all users of the PC share.
     shared: bool,
-    made: u64,
+    pub made: u64,
     is_dir: bool,
     empty: bool,
 }
 
 /// What can be seen on the desktop.
-fn entries(desktops: &[&Path]) -> Vec<Entry> {
+pub fn entries(desktops: &[&Path]) -> Vec<Entry> {
     let mut v = vec![];
     for (i, dir) in desktops.iter().enumerate() {
         for e in fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -340,7 +340,8 @@ pub fn main() -> Result<(), String> {
         return switched(false).map_err(|e| e.to_string()); // turned off in the meantime
     }
     if plan.items.iter().any(|i| set.kinds().contains(&i.kind)) {
-        setup::move_out(&plan, &set.kinds(), &set.workspace, true, &mut |_, _| {}).map_err(|e| e.to_string())?;
+        let r = setup::move_out(&plan, &set.kinds(), &set.workspace, true, &mut |_, _| {});
+        arrivals::arrived(&r.map_err(|e| e.to_string())?.places);
     }
     Ok(())
 }

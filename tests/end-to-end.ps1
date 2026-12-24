@@ -59,6 +59,8 @@ Add-Type -Namespace E2e -Name Win -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
 [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool SystemParametersInfoW(int a, int b, System.Text.StringBuilder s, int f);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowExW(IntPtr p, IntPtr a, string c, string n);
+[DllImport("user32.dll")] public static extern int GetWindowLongW(IntPtr h, int i);
 [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, int m, IntPtr w, IntPtr l);
 [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateFileW(string f, uint a, uint s, IntPtr p, uint d, uint g, IntPtr t);
 [DllImport("kernel32.dll")] static extern bool SetFileInformationByHandle(IntPtr h, int c, long[] i, int n);
@@ -76,6 +78,18 @@ public static bool Age(string file, int minutes) {
 function Find([string] $Class) { [E2e.Win]::FindWindowW($Class, [NullString]::Value) }
 function Part([string] $Class) { (Find $Class) -ne [IntPtr]::Zero }
 function Wallpaper { $s = [Text.StringBuilder]::new(520); $null = [E2e.Win]::SystemParametersInfoW(0x73, 520, $s, 0); "$s" }
+# the desktop icons: 'shown', 'hidden', or nothing when Explorer is not there
+function Icons {
+    foreach ($class in 'Progman', 'WorkerW') {
+        $top = [IntPtr]::Zero
+        while (($top = [E2e.Win]::FindWindowExW([IntPtr]::Zero, $top, $class, [NullString]::Value)) -ne [IntPtr]::Zero) {
+            $view = [E2e.Win]::FindWindowExW($top, [IntPtr]::Zero, 'SHELLDLL_DefView', [NullString]::Value)
+            if ($view -eq [IntPtr]::Zero) { continue }
+            $list = [E2e.Win]::FindWindowExW($view, [IntPtr]::Zero, 'SysListView32', [NullString]::Value)
+            if ([E2e.Win]::GetWindowLongW($list, -16) -band 0x10000000) { return 'shown' } else { return 'hidden' }
+        }
+    }
+}
 function Picture([string] $Name) {
     if (-not $Pictures) { return }
     New-Item -ItemType Directory -Force $Pictures | Out-Null
@@ -105,6 +119,8 @@ $link.TargetPath = "$desktop\Thesis"; $link.Save()
 function Snapshot { Get-ChildItem $desktop -Recurse -File -Force | Sort-Object FullName | ForEach-Object { "$($_.FullName) $((Get-FileHash $_.FullName).Hash)" } }
 $before = Snapshot
 $oldPicture = Wallpaper
+$settings = "$data\settings.ini"
+function Setting([string] $Line) { (Get-Content $settings) -contains $Line }
 
 Write-Host 'Setting up'
 Check 'setup reports success' ((Run $Exe '--install', '--quiet') -eq 0)
@@ -120,6 +136,7 @@ Check 'a folder that a shortcut points to stays' ((Test-Path "$desktop\Thesis") 
 Check 'the legal texts are with it' (Test-Path "$install\Licence and legal.txt")
 Check 'it is in the Start menu' (Test-Path "$menu\Deskslab.lnk")
 $entry = Get-ItemProperty "$registry\Uninstall\Deskslab" -ErrorAction SilentlyContinue
+Check 'the desktop icons are hidden, and that is remembered' (Setting 'icons=hidden')
 Check 'it is under Installed apps' ($entry.UninstallString -eq "`"$installed`" --uninstall")
 
 if ($Real) {
@@ -128,6 +145,10 @@ if ($Real) {
     $task = Get-ScheduledTask Deskslab -ErrorAction SilentlyContinue
     Check 'it starts at sign-in, without raised rights' ($task.Principal.RunLevel -eq 'Limited' -and $task.Actions[0].Execute -eq $installed)
     Check 'the desktop picture is Deskslab''s' (Until { (Wallpaper).StartsWith($data) }) (Wallpaper)
+    Check 'the desktop icons are out of sight' ((Icons) -eq 'hidden') (Icons)
+    [IO.File]::WriteAllText("$desktop\just made.txt", 'x')
+    Check 'something new gets a dot' (Until { (Get-Content "$data\new.txt" -ErrorAction SilentlyContinue) -contains "$desktop\just made.txt" })
+    Remove-Item "$desktop\just made.txt"
     $net = Get-NetTCPConnection -OwningProcess (Get-Process Deskslab).Id -ErrorAction SilentlyContinue
     Check 'no network connections: nobody has switched the update notice on' (-not $net)
     (New-Object -ComObject Shell.Application).MinimizeAll(); Start-Sleep 2
@@ -144,7 +165,7 @@ if ($Real) {
 }
 
 Write-Host 'Update notice'
-$settings = "$data\settings.ini"; $answer = "$data\update.ini"
+$answer = "$data\update.ini"
 Check 'it is off until somebody chooses' (-not ((Get-Content $settings) -match '^updates='))
 Check 'then nothing is asked' ((Run $installed '--check') -eq 0 -and -not (Test-Path $answer))
 $kept = Get-Content $settings
@@ -202,6 +223,7 @@ $null = Run $installed '--auto'
 Check 'what is new waits' ((Test-Path "$desktop\new one.txt") -and (Test-Path "$desktop\New trip"))
 foreach ($f in 'new one.txt', 'New folder\plan.txt', 'New folder', 'New trip\plan.txt', 'New trip') { $null = [E2e.Win]::Age("$desktop\$f", 11) }
 Check 'after ten minutes it moves' ((Tidied "$workspace\02 Docs\new one.txt") -and (Test-Path "$workspace\05 Folders\New trip\plan.txt"))
+Check 'and what has moved gets a dot' ((Get-Content "$data\new.txt") -contains "$workspace\05 Folders\New trip")
 Check 'a folder without a name does not' (Test-Path "$desktop\New folder\plan.txt")
 Check 'what was there before does not' (Test-Path "$desktop\there before.txt")
 Check 'undo brings it back' ((Run $installed '--undo', '--quiet') -eq 0 -and (Test-Path "$desktop\new one.txt"))
@@ -226,7 +248,13 @@ Check 'it leaves the folders of the Workspace alone' ((Test-Path "$workspace\Fil
 Check 'what the old version left is gone' (-not ($old | Where-Object { Test-Path $_ }))
 Check 'and nothing else is' (-not ($other | Where-Object { -not (Test-Path $_) }))
 Rename-Item "$workspace\Films" '04 Media'; Remove-Item "$desktop\mine.txt"
-Check 'it keeps the settings' ((Get-Content $settings) -contains 'scene=stillwater')
+Check 'it keeps the settings' ((Setting 'scene=stillwater') -and (Setting 'icons=hidden'))
+# from a version that did not know about icons: an update does not hide them
+if (-not $Real) {
+    (Get-Content $settings) -notmatch '^icons=' | Set-Content $settings
+    Check 'an update from an older version reports success' ((Run $Exe '--install', '--quiet') -eq 0)
+    Check 'it leaves the desktop icons alone' (Setting 'icons=untouched')
+}
 if ($Real) {
     Check 'the parts run again' ((Until { Part 'DeskslabSideBar' }) -and (Until { Part 'DeskslabWallpaperControl' }))
     Check 'the picture is the new scene' (Until { (Wallpaper) -like '*stillwater*' }) (Wallpaper)
@@ -253,12 +281,14 @@ Check 'the Installed apps entry is gone' (-not (Test-Path "$registry\Uninstall\D
 if ($Real) {
     Check 'nothing is running' (Until { -not (Get-Process Deskslab -ErrorAction SilentlyContinue) })
     Check 'the sign-in task is gone' (-not (Get-ScheduledTask Deskslab -ErrorAction SilentlyContinue))
+    Check 'the desktop icons are back' ((Icons) -eq 'shown') (Icons)
     Check 'the old desktop picture is back' ((Wallpaper) -eq $oldPicture) "$(Wallpaper) instead of $oldPicture"
     Start-Sleep 1; Picture 'after-removal'
 
     Write-Host 'On a desktop with only a colour'
     $null = [E2e.Win]::SystemParametersInfoW(0x14, 0, [Text.StringBuilder]::new(''), 3)
-    Check 'setup reports success' ((Run $Exe '--install', '--quiet', '--no-tidy') -eq 0)
+    Check 'setup reports success' ((Run $Exe '--install', '--quiet', '--no-tidy', '--keep-icons') -eq 0)
+    Check 'the desktop icons stay' ((Icons) -eq 'shown') (Icons)
     Check 'the desktop picture is Deskslab''s' (Until { (Wallpaper).StartsWith($data) }) (Wallpaper)
     Check 'removal reports success' ((Run $installed '--uninstall', '--quiet') -eq 0)
     Check 'the desktop has only a colour again' ((Wallpaper) -eq '') (Wallpaper)

@@ -8,7 +8,7 @@
 //! | `--tidy`              | the window, at the tidy page                                     |
 //! | `--uninstall`         | the window, at the remove page                                   |
 //! | `--guide`             | the window, at the guide                                         |
-//! | `--install --quiet`   | set up without a window; add `--no-tidy` to leave the desktop alone |
+//! | `--install --quiet`   | set up without a window; add `--no-tidy` to leave the files on the desktop, and `--keep-icons` to leave its icons |
 //! | `--uninstall --quiet` | remove without a window; add `--files-back` to undo tidying first |
 //! | `--tidy --quiet`      | tidy without a window                                            |
 //! | `--undo --quiet`      | put the last tidied files back                                   |
@@ -22,6 +22,7 @@
 
 #![windows_subsystem = "windows"]
 
+mod arrivals;
 mod auto;
 mod bar;
 mod drop;
@@ -64,7 +65,7 @@ fn main() {
         Some("--wallpaper") => wall::main(&args).map_err(|e| e.message()),
         Some("--check") => update::main(args.get(1).map_or("", String::as_str)),
         Some("--auto") => auto::main(),
-        Some("--install") if has("--quiet") => install(!has("--no-tidy")),
+        Some("--install") if has("--quiet") => install(!has("--no-tidy"), !has("--keep-icons")),
         Some("--uninstall") if has("--quiet") => problems(setup::uninstall(has("--files-back"), &mut |_| {})),
         Some("--tidy") if has("--quiet") => tidy(),
         Some("--undo") if has("--quiet") => undo(),
@@ -90,12 +91,13 @@ fn scan(workspace: &Path) -> Result<tidy::Plan, String> {
     tidy::scan(&paths::paths().desktop, &tidy::Around::here(workspace)).map_err(|e| e.to_string())
 }
 
-fn install(with_tidy: bool) -> Outcome {
+fn install(with_tidy: bool, hide_icons: bool) -> Outcome {
     let settings = Settings::load();
-    let with_tidy = with_tidy && !paths::paths().is_installed(); // an update leaves the desktop as it is
+    let first = !paths::paths().is_installed(); // an update leaves the desktop as it is
+    let (with_tidy, hide_icons) = (with_tidy && first, (hide_icons && first).then_some(true));
     let workspace = tidy::choose_workspace(&paths::paths().desktop, &settings.workspace);
     let tidy = if with_tidy { Some((scan(&workspace)?, Kind::ALL.to_vec())) } else { None };
-    let out = setup::install(&setup::Choices { settings, tidy }, &mut |_, _| {})?;
+    let out = setup::install(&setup::Choices { settings, tidy, hide_icons }, &mut |_, _| {})?;
     problems(out.notes)
 }
 

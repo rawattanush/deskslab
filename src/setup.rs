@@ -6,10 +6,11 @@
 //! * a Start menu shortcut, and an entry in "Installed apps" so Windows can remove it;
 //! * one sign-in task (or, where tasks are not allowed, one entry in the user's Run key);
 //! * the desktop picture, which is remembered first and put back on removal;
+//! * whether the desktop icons are shown, if somebody chooses that; they come back on removal;
 //! * a `Workspace` folder, which belongs to the user and stays.
 
 use crate::paths::{paths, same, EXE};
-use crate::settings::Settings;
+use crate::settings::{Icons, Settings};
 use crate::{auto, guide, log, shell, tidy};
 use std::fs;
 use std::io;
@@ -29,6 +30,29 @@ pub const TASK: &str = "Deskslab";
 pub const BAR_CLASS: PCWSTR = w!("DeskslabSideBar");
 pub const WALL_CLASS: PCWSTR = w!("DeskslabWallpaperControl");
 pub const WINDOW_CLASS: PCWSTR = w!("DeskslabWindow");
+
+/// What runs by itself. A type of its own, because two equal `PCWSTR` need not be `==`: that compares addresses.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Part {
+    Bar,
+    Wall,
+}
+
+impl Part {
+    fn class(self) -> PCWSTR {
+        match self {
+            Self::Bar => BAR_CLASS,
+            Self::Wall => WALL_CLASS,
+        }
+    }
+
+    fn arg(self) -> &'static str {
+        match self {
+            Self::Bar => "--bar",
+            Self::Wall => "--wallpaper",
+        }
+    }
+}
 
 // ------------------------------------------------------------------ registry
 
@@ -397,11 +421,11 @@ fn start_as_user() -> Result<()> {
 }
 
 /// Start one part from the installed program, and wait until it is there.
-pub fn start(class: PCWSTR) -> bool {
+pub fn start(part: Part) -> bool {
+    let (class, arg) = (part.class(), part.arg());
     if is_running(class) {
         return true;
     }
-    let arg = if class == BAR_CLASS { "--bar" } else { "--wallpaper" };
     if !elevated() || start_as_user().is_err() {
         if let Err(e) = spawn(&paths().installed_exe(), arg) {
             log::note(&format!("could not start {arg}: {e}"));
@@ -446,19 +470,25 @@ pub fn start_all() -> Result<()> {
 }
 
 /// Switch the side bar or the wallpaper on or off, now and for later.
-pub fn switch(class: PCWSTR, on: bool) -> bool {
-    Settings::update(|s| *(if class == BAR_CLASS { &mut s.bar } else { &mut s.wallpaper }) = on);
+pub fn switch(part: Part, on: bool) -> bool {
+    Settings::update(|s| match part {
+        Part::Bar => s.bar = on,
+        Part::Wall => s.wallpaper = on,
+    });
+    if part == Part::Bar && !on {
+        icons_back(true);
+    }
     if paths().sandbox {
         return true;
     }
     if on {
-        if class == WALL_CLASS {
+        if part == Part::Wall {
             let _ = remember_wallpaper();
         }
-        return start(class);
+        return start(part);
     }
-    stop(class);
-    if class == WALL_CLASS {
+    stop(part.class());
+    if part == Part::Wall {
         if let Err(e) = restore_wallpaper() {
             log::note(&format!("the old desktop picture could not be restored: {}", e.message()));
         }
@@ -472,6 +502,63 @@ pub fn open_window(page: Option<&str>) {
     if let Err(e) = std::process::Command::new(exe).args(page).spawn() {
         log::note(&format!("the window did not open: {e}"));
     }
+}
+
+// ------------------------------------------------------------------ the icons on the desktop
+
+/// Are the desktop icons shown? `None` when Windows doesn't say.
+pub fn icons_shown() -> Option<bool> {
+    match paths().sandbox {
+        true => Some(Settings::load().icons != Icons::Hidden),
+        false => shell::icons_shown(),
+    }
+}
+
+/// Will the icons be hidden as soon as the side bar is there?
+pub fn icons_hidden() -> bool {
+    let s = Settings::load();
+    s.bar && s.icons == Icons::Resting || icons_shown() == Some(false)
+}
+
+/// Show or hide the desktop icons, now and for later. That Deskslab has hidden them is remembered, so that they can come
+/// back; what somebody has hidden on their own stays their affair.
+pub fn show_icons(on: bool) -> bool {
+    // Windows only knows "the other way round": two at once would undo each other
+    let _turn = Turn::at(w!("Local\\Deskslab.Icons"), 10_000);
+    let remember = |icons| drop(Settings::update(|s| s.icons = icons));
+    let done = match icons_shown() {
+        Some(now) if now == on => {
+            if !on && Settings::load().icons == Icons::Resting {
+                remember(Icons::Hidden);
+            }
+            true
+        }
+        Some(_) => {
+            if !on {
+                remember(Icons::Hidden); // first, in case it only happens later
+            }
+            paths().sandbox || shell::switch_icons(on)
+        }
+        // Explorer reads this when it starts
+        None => on && write_registry("Explorer\\Advanced", &[("HideIcons", Value::Number(0))]).is_ok(),
+    };
+    if on && done {
+        remember(Icons::Untouched);
+    }
+    done
+}
+
+/// The side bar goes, so icons that Deskslab has hidden have to be back. `rest`: only until the side bar is back, too.
+pub fn icons_back(rest: bool) -> bool {
+    if Settings::load().icons != Icons::Hidden {
+        return true;
+    }
+    let by_hand = icons_shown() == Some(true); // somebody wants to see them, also when the side bar is back
+    let done = show_icons(true);
+    if rest && done && !by_hand {
+        Settings::update(|s| s.icons = Icons::Resting);
+    }
+    done
 }
 
 // ------------------------------------------------------------------ installing
@@ -508,9 +595,23 @@ pub enum State {
     Skipped,
 }
 
+/// The side bar is back, so the icons need not be. Asked again here, because it may just have been switched off.
+pub fn rest_is_over() {
+    let _turn = Turn::at(w!("Local\\Deskslab.Icons"), 10_000);
+    let s = Settings::load();
+    if s.bar && s.icons == Icons::Resting {
+        show_icons(false);
+    }
+}
+
+/// What to do when Explorer doesn't listen.
+pub const ICONS_BY_HAND: &str = "Right-click the desktop and choose View, then Show desktop icons.";
+
 pub struct Choices {
     pub settings: Settings,
     pub tidy: Option<(tidy::Plan, Vec<tidy::Kind>)>,
+    /// Hide the desktop icons, or show them. `None`: leave them as they are.
+    pub hide_icons: Option<bool>,
 }
 
 impl Choices {
@@ -622,6 +723,7 @@ pub fn install(c: &Choices, tell: &mut dyn FnMut(Step, State)) -> std::result::R
     let made = tidy::make_workspace(&settings.workspace)
         .map_err(|e| format!("Could not make the folder {}: {e}", settings.workspace.display()))?;
     remember_folders(&made);
+    settings.icons = Settings::load().icons; // may have changed since the window was opened
     settings.save().map_err(|e| format!("Could not save the settings: {e}"))?;
     if let Err(e) = auto::installed(settings.auto) {
         log::note(&format!("could not note what stays on the desktop: {e}"));
@@ -677,16 +779,28 @@ pub fn install(c: &Choices, tell: &mut dyn FnMut(Step, State)) -> std::result::R
     tell(Step::Register, if fine { State::Done } else { State::Skipped });
 
     tell(Step::Start, State::Working(0, 0));
-    let mut ok = true;
+    let (mut ok, mut bar) = (true, settings.bar);
     if !p.sandbox {
-        for (on, class, what) in
-            [(settings.wallpaper, WALL_CLASS, "The wallpaper"), (settings.bar, BAR_CLASS, "The side bar")]
+        for (on, part, what) in
+            [(settings.wallpaper, Part::Wall, "The wallpaper"), (settings.bar, Part::Bar, "The side bar")]
         {
-            if on && !start(class) {
+            if on && !start(part) {
                 out.notes.push(format!("{what} did not start. The log file says why."));
                 ok = false;
+                bar &= part != Part::Bar;
             }
         }
+    }
+    // without the side bar, nobody would find what is on the desktop
+    let fine = match c.hide_icons {
+        _ if !bar => icons_back(true),
+        Some(hide) => show_icons(!hide),
+        None => true,
+    };
+    if !fine {
+        let what = if bar && c.hide_icons == Some(true) { "hidden" } else { "shown again" };
+        out.notes.push(format!("The desktop icons could not be {what}. {ICONS_BY_HAND}"));
+        ok = false;
     }
     tell(Step::Start, if ok { State::Done } else { State::Skipped });
     if updating {
@@ -699,14 +813,19 @@ pub fn install(c: &Choices, tell: &mut dyn FnMut(Step, State)) -> std::result::R
     Ok(out)
 }
 
-/// Only one Deskslab process at a time moves files.
+/// Only one Deskslab process at a time moves files, switches the desktop icons or changes the settings.
 pub struct Turn(HANDLE);
 
 impl Turn {
     /// `None` when another one is still at it after `wait` milliseconds.
     pub fn take(wait: u32) -> Option<Self> {
+        Self::at(w!("Local\\Deskslab.Files"), wait)
+    }
+
+    /// The same thread can take a turn that it already has.
+    pub fn at(name: PCWSTR, wait: u32) -> Option<Self> {
         unsafe {
-            let h = CreateMutexW(None, false, w!("Local\\Deskslab.Files")).ok()?;
+            let h = CreateMutexW(None, false, name).ok()?;
             let r = WaitForSingleObject(h, wait);
             if r == WAIT_OBJECT_0 || r == WAIT_ABANDONED {
                 return Some(Self(h));
@@ -846,7 +965,10 @@ pub fn uninstall(put_files_back: bool, tell: &mut dyn FnMut(&str)) -> Vec<String
     tell("Closing the side bar and wallpaper");
     stop(BAR_CLASS);
     stop(WALL_CLASS);
-    tell("Restoring your desktop picture");
+    tell("Restoring your desktop");
+    if !icons_back(false) {
+        problems.push(format!("Your desktop icons are still hidden. {ICONS_BY_HAND}"));
+    }
     if let Err(e) = restore_wallpaper() {
         problems.push(format!("Your old desktop picture could not be restored: {}", e.message()));
     }
@@ -892,6 +1014,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn task_text_is_escaped() {
+        let x = task_xml(Path::new("C:\\Users\\R&D <x>\\Deskslab.exe"), "PC\\R&D");
+        assert!(x.contains("C:\\Users\\R&amp;D &lt;x&gt;\\Deskslab.exe"));
+        assert!(x.contains("<UserId>PC\\R&amp;D</UserId>"));
+        assert!(!x.contains("R&D"));
+    }
+
+    #[test]
     fn a_program_that_is_held_for_a_moment_is_put_in_place() {
         use std::os::windows::fs::OpenOptionsExt;
         let dir = std::env::temp_dir().join(format!("deskslab-held-{}", std::process::id()));
@@ -914,11 +1044,21 @@ mod tests {
     }
 
     #[test]
-    fn task_text_is_escaped() {
-        let x = task_xml(Path::new("C:\\Users\\R&D <x>\\Deskslab.exe"), "PC\\R&D");
-        assert!(x.contains("C:\\Users\\R&amp;D &lt;x&gt;\\Deskslab.exe"));
-        assert!(x.contains("<UserId>PC\\R&amp;D</UserId>"));
-        assert!(!x.contains("R&D"));
+    fn each_part_is_itself() {
+        let text = |p: PCWSTR| unsafe { p.to_string() }.unwrap();
+        assert_eq!((text(Part::Bar.class()), Part::Bar.arg()), (text(BAR_CLASS), "--bar"));
+        assert_eq!((text(Part::Wall.class()), Part::Wall.arg()), (text(WALL_CLASS), "--wallpaper"));
+        assert!(Part::Bar != Part::Wall && text(BAR_CLASS) != text(WALL_CLASS));
+    }
+
+    #[test]
+    fn a_turn_is_for_one_thread_at_a_time() {
+        let name = w!("Local\\Deskslab.Test.Turn");
+        let first = Turn::at(name, 0);
+        assert!(first.is_some() && Turn::at(name, 0).is_some(), "the same thread may");
+        assert!(std::thread::spawn(|| Turn::at(w!("Local\\Deskslab.Test.Turn"), 0).is_none()).join().unwrap());
+        drop(first);
+        assert!(std::thread::spawn(|| Turn::at(w!("Local\\Deskslab.Test.Turn"), 0).is_some()).join().unwrap());
     }
 
     #[test]

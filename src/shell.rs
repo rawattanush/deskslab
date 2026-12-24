@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::Security::{GetLengthSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::*;
 use windows::Win32::System::ProcessStatus::EnumProcesses;
@@ -214,6 +215,74 @@ pub fn bring_to_front(h: HWND) {
             let _ = AttachThreadInput(fg, me, false);
         }
     }
+}
+
+// ------------------------------------------------------------------ the icons on the desktop
+
+/// The account a process runs under.
+fn user_of(pid: u32) -> Option<Vec<u8>> {
+    unsafe {
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let (mut token, mut buf, mut n) = (HANDLE::default(), [0u64; 32], 0);
+        let mut user = None;
+        if OpenProcessToken(p, TOKEN_QUERY, &mut token).is_ok() {
+            let to = Some(buf.as_mut_ptr() as *mut c_void);
+            if GetTokenInformation(token, TokenUser, to, size_of_val(&buf) as u32, &mut n).is_ok() {
+                let sid = (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid;
+                user = Some(std::slice::from_raw_parts(sid.0 as *const u8, GetLengthSid(sid) as usize).to_vec());
+            }
+            let _ = CloseHandle(token);
+        }
+        let _ = CloseHandle(p);
+        user
+    }
+}
+
+/// Explorer's view of the desktop, and the list of icons in it. `None` while Explorer is not there, or when it belongs
+/// to somebody else: Deskslab was started with another account's administrator rights then.
+fn desktop_icons() -> Option<(HWND, HWND)> {
+    struct Search {
+        explorer: u32,
+        view: Option<HWND>,
+    }
+    unsafe extern "system" fn look(h: HWND, to: LPARAM) -> BOOL {
+        let (s, mut name, mut pid) = (&mut *(to.0 as *mut Search), [0u16; 16], 0);
+        GetClassNameW(h, &mut name);
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if pid == s.explorer && matches!(&*from_wide(&name), "Progman" | "WorkerW") {
+            s.view = FindWindowExW(h, None, w!("SHELLDLL_DefView"), None).ok();
+        }
+        s.view.is_none().into()
+    }
+    unsafe {
+        let mut s = Search { explorer: 0, view: None };
+        GetWindowThreadProcessId(GetShellWindow(), Some(&mut s.explorer));
+        if s.explorer == 0 || user_of(s.explorer)? != user_of(std::process::id())? {
+            return None;
+        }
+        let _ = EnumWindows(Some(look), LPARAM(&mut s as *mut _ as isize)); // an error only says that it was found
+        let view = s.view?;
+        Some((view, FindWindowExW(view, None, w!("SysListView32"), None).ok()?))
+    }
+}
+
+pub fn icons_shown() -> Option<bool> {
+    let (_, list) = desktop_icons()?;
+    Some(unsafe { GetWindowLongW(list, GWL_STYLE) } as u32 & WS_VISIBLE.0 != 0)
+}
+
+/// Do what "Show desktop icons" in the menu of the desktop does; Explorer remembers it by itself. It works in its own
+/// time, so this waits until the icons are as they should be.
+pub fn switch_icons(on: bool) -> bool {
+    const SHOW_DESKTOP_ICONS: usize = 0x7402;
+    let Some((view, _)) = desktop_icons() else { return false };
+    if unsafe { PostMessageW(view, WM_COMMAND, WPARAM(SHOW_DESKTOP_ICONS), LPARAM(0)) }.is_err() {
+        return false;
+    }
+    (0..100).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        icons_shown() == Some(on)
+    })
 }
 
 // ------------------------------------------------------------------ the screen and the mouse

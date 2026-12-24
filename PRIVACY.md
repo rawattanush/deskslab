@@ -36,9 +36,9 @@ the switch.
 ## What it keeps on your PC
 
 In `%LOCALAPPDATA%\Deskslab`: your settings, the number of the latest version and when it was asked for, a record of
-moved files (needed to undo), a list of what stays on the desktop (while **Keep it tidy** is on), copies of the pictures
-you add, a copy of your old desktop picture, drawn wallpapers, and a small log that can contain file names. The log is
-deleted and started again when it passes 128 KB.
+moved files (needed to undo), a list of what stays on the desktop (while **Keep it tidy** is on), a list of what is new
+and has a dot, copies of the pictures you add, a copy of your old desktop picture, drawn wallpapers, and a small log
+that can contain file names. The log is deleted and started again when it passes 128 KB.
 
 All of it stays on your PC. Removing Deskslab deletes the whole folder.
 

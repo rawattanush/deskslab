@@ -1,8 +1,26 @@
 //! The few choices Deskslab remembers: a plain `name=value` file that can be read and edited by hand.
 
 use crate::paths::paths;
+use crate::setup::Turn;
 use crate::tidy::Kind;
 use std::path::{Path, PathBuf};
+use windows::core::w;
+
+/// What Deskslab has done to the icons on the desktop.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Icons {
+    /// Nothing, or they are back: shown or hidden, that was somebody's own choice.
+    #[default]
+    Untouched,
+    Hidden,
+    /// Shown while the side bar is away; it hides them again when it is back.
+    Resting,
+}
+
+impl Icons {
+    const ALL: [(Self, &'static str); 3] =
+        [(Self::Untouched, "untouched"), (Self::Hidden, "hidden"), (Self::Resting, "resting")];
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -15,6 +33,7 @@ pub struct Settings {
     pub updates: Option<bool>,
     /// New things on the desktop move into the Workspace by themselves.
     pub auto: bool,
+    pub icons: Icons,
     /// Kinds of things that tidying leaves on the desktop.
     pub leave: Vec<Kind>,
     pub scene: String,
@@ -30,6 +49,7 @@ impl Default for Settings {
             pinned: false,
             updates: None,
             auto: false,
+            icons: Icons::Untouched,
             leave: vec![],
             scene: "horizon".into(),
             workspace: PathBuf::new(),
@@ -58,6 +78,7 @@ impl Settings {
                 "pinned" => s.pinned = on,
                 "updates" => s.updates = Some(on),
                 "auto" => s.auto = on,
+                "icons" => s.icons = Icons::ALL.iter().find(|i| i.1 == v).map(|i| i.0).unwrap_or_default(),
                 "leave" => {
                     s.leave = v.split(',').filter_map(|n| Kind::ALL.into_iter().find(|k| k.key() == n)).collect()
                 }
@@ -72,9 +93,10 @@ impl Settings {
     fn text(&self) -> String {
         let f = |b: bool| b as u8;
         let updates = self.updates.map(|on| format!("updates={}\r\n", f(on))).unwrap_or_default();
+        let icons = Icons::ALL.iter().find(|i| i.0 == self.icons).map_or("", |i| i.1);
         let leave = self.leave.iter().map(|k| k.key()).collect::<Vec<_>>().join(",");
         format!(
-            "bar={}\r\nwallpaper={}\r\nautostart={}\r\npinned={}\r\n{updates}auto={}\r\nleave={leave}\r\nscene={}\r\nworkspace={}\r\n",
+            "bar={}\r\nwallpaper={}\r\nautostart={}\r\npinned={}\r\n{updates}auto={}\r\nicons={icons}\r\nleave={leave}\r\nscene={}\r\nworkspace={}\r\n",
             f(self.bar),
             f(self.wallpaper),
             f(self.autostart),
@@ -106,6 +128,8 @@ impl Settings {
 
     /// Change one thing without losing what another Deskslab process saved meanwhile.
     pub fn update(f: impl FnOnce(&mut Self)) -> Self {
+        // the window and the side bar may both change something in the same moment
+        let _turn = Turn::at(w!("Local\\Deskslab.Settings"), 2000);
         let mut s = Self::load();
         f(&mut s);
         if let Err(e) = s.save() {
@@ -133,6 +157,7 @@ mod tests {
             pinned: true,
             updates: Some(false),
             auto: true,
+            icons: Icons::Resting,
             leave: vec![Kind::Projects, Kind::Shortcuts],
             scene: "aurora".into(),
             workspace: "C:\\Users\\Zoë\\Workspace".into(),
@@ -159,7 +184,7 @@ mod tests {
     #[test]
     fn damaged_files_fall_back_to_safe_values() {
         let s = Settings::parse(
-            "scene=..\\..\\evil\nworkspace=relative\\path\nnonsense\n=\nbar\nauto=yes\nleave=everything,,",
+            "scene=..\\..\\evil\nworkspace=relative\\path\nnonsense\n=\nbar\nauto=yes\nicons=gone\nleave=everything,,",
         );
         assert_eq!(s, Settings::default());
     }

@@ -4,8 +4,9 @@
 //! It is one see-through window that is only drawn while it is open. Hidden, it looks where the mouse is 25 times a
 //! second and does nothing else.
 
+use crate::arrivals::{self, Desk, New};
 use crate::gfx::*;
-use crate::settings::Settings;
+use crate::settings::{Icons, Settings};
 use crate::shell::{self, Found};
 use crate::style::*;
 use crate::usage::{self, What};
@@ -109,6 +110,8 @@ enum Act {
     Update,
     Focus,
     Tidy,
+    /// Tell what stays on the desktop, and why.
+    Why,
     PutBack(PathBuf),
     /// Into this folder, these things.
     Move(PathBuf, Vec<PathBuf>),
@@ -120,6 +123,8 @@ struct Moved {
     more: String,
     /// The record that takes it back.
     record: Option<PathBuf>,
+    /// What did not move.
+    stays: Vec<tidy::Stay>,
     at: Instant,
 }
 
@@ -128,20 +133,28 @@ impl Moved {
     const SECONDS: u64 = 20;
 
     fn new(text: impl Into<String>, more: &str, record: Option<PathBuf>) -> Self {
-        Self { text: text.into(), more: more.to_uppercase(), record, at: Instant::now() }
+        Self { text: text.into(), more: more.to_uppercase(), record, stays: vec![], at: Instant::now() }
     }
 
-    fn of(result: std::io::Result<tidy::Report>, more: &str) -> Self {
+    /// `more`: where things went. `stays`: what nobody tried to move, with the reasons.
+    fn of(result: std::io::Result<tidy::Report>, more: &str, mut stays: Vec<tidy::Stay>) -> Self {
         match result {
-            Ok(r) if r.moved > 0 => {
-                let left = r.left.len();
-                let more = if left > 0 { format!("{left} could not move") } else { more.into() };
-                Self::new(format!("{} MOVED", r.moved), &more, r.record)
+            Ok(r) => {
+                let text = match (r.moved, r.left.len()) {
+                    (0, 0) => "ALREADY TIDY".into(),
+                    (0, _) => "NOT MOVED".into(),
+                    (n, _) => format!("{n} MOVED"),
+                };
+                stays.splice(0..0, r.left);
+                let more = match (&stays[..], r.moved) {
+                    ([], 0) => "nothing had to move".into(),
+                    ([], _) => more.into(),
+                    ([one], 0) if text == "NOT MOVED" => one.why.clone(),
+                    ([_], _) => "1 stays: click to see why".into(),
+                    (all, _) => format!("{} stay: click to see why", all.len()),
+                };
+                Self { stays, ..Self::new(text, &more, r.record) }
             }
-            Ok(r) => match r.left.first() {
-                Some(s) => Self::new("NOT MOVED", &s.why, None),
-                None => Self::new("ALREADY TIDY", "nothing had to move", None),
-            },
             Err(e) => {
                 log::note(&format!("nothing was moved: {e}"));
                 Self::new("NOT MOVED", "the log file says why", None)
@@ -222,6 +235,10 @@ struct Bar {
     note: Option<(String, Instant)>,
     watch: u32,
     seen: [Option<SystemTime>; 4],
+    /// What has come and nobody has looked at yet, what is on the desktop, and when these last changed.
+    new: New,
+    desk: Desk,
+    desk_seen: [Option<SystemTime>; 3],
     /// There is a newer Deskslab, and when to see next whether it is time to ask.
     newer: Option<update::Version>,
     ask_at: Instant,
@@ -239,6 +256,8 @@ struct Bar {
     /// Files are being moved, and what came of it the last time.
     busy: bool,
     moved: Option<Moved>,
+    /// The desktop icons came back while the bar was away: hide them again.
+    rest: bool,
     /// When to look for new things on the desktop, if that is switched on.
     tidy_at: Instant,
     /// What somebody is dragging over the bar, and since when it has been at the edge of the screen.
@@ -279,7 +298,12 @@ fn split_number(name: &str) -> (Option<String>, String) {
 fn read_folders(workspace: &Path, open: &[PathBuf]) -> (Vec<Folder>, usize) {
     let folder = |label: String, num, path: PathBuf, glyph| {
         let is_open = open.contains(&path);
-        let all = shell::list(&path, 1000);
+        let mut all = shell::list(&path, 1000);
+        if path == paths().desktop {
+            // Windows shows the desktop that all users share together with one's own
+            all.extend(shell::list(&paths().public_desktop, 1000));
+            all.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
+        }
         let inside = all.iter().take(if is_open { 250 } else { 0 });
         let inside = inside.map(|e| (e.name.clone(), e.path.clone(), e.is_dir)).collect();
         Folder { label, num, count: all.len(), path, glyph, open: is_open, inside }
@@ -425,6 +449,9 @@ impl Bar {
             note: None,
             watch: 0,
             seen: [None; 4],
+            new: New::default(),
+            desk: Desk::default(),
+            desk_seen: [None; 3],
             newer: update::news(),
             ask_at: now + Duration::from_secs(60), // signing in is busy enough
             ask: update::When::Start,
@@ -437,6 +464,7 @@ impl Bar {
             program_rows: 0,
             busy: false,
             moved: None,
+            rest: set.icons == Icons::Resting,
             tidy_at: now + Duration::from_secs(120),
             drag: vec![],
             drag_edge: None,
@@ -452,6 +480,7 @@ impl Bar {
 
     fn start(&mut self, g: &Gfx) {
         self.load();
+        self.look_at_desktop();
         shell::build_index(self.index.clone(), self.workspace.clone());
         self.register(true);
         if self.show.to == 1.0 {
@@ -536,6 +565,7 @@ impl Bar {
         }
         if let Some(m) = new.moved {
             (self.busy, self.moved) = (false, Some(m));
+            let _ = self.desk.look(&auto::desktops(), &self.new); // what has just been put back is not news
             self.load();
         }
         self.set_moving(true);
@@ -579,6 +609,7 @@ impl Bar {
         let now = self.stamps();
         if now[0] != self.seen[0] || now[1] != self.seen[1] {
             let set = Settings::load();
+            self.rest = set.bar && set.icons == Icons::Resting;
             if set.workspace != self.workspace {
                 self.workspace = set.workspace;
                 self.load();
@@ -598,6 +629,7 @@ impl Bar {
                 self.set_moving(true);
             }
         }
+        self.look_at_desktop();
         if Instant::now() >= self.ask_at && !shell::shell_fullscreen() {
             self.ask_at = Instant::now() + Duration::from_secs(600);
             let when = std::mem::replace(&mut self.ask, update::When::Due);
@@ -613,7 +645,44 @@ impl Bar {
             self.moved = None;
             self.set_moving(true);
         }
+        // right after signing in, Explorer may not be there yet
+        if self.rest && setup::icons_shown().is_some() {
+            self.rest = false;
+            std::thread::spawn(setup::rest_is_over);
+        }
         self.seen = self.stamps();
+    }
+
+    /// Notice what comes to the desktop, and what the process that tidies has moved.
+    fn look_at_desktop(&mut self) {
+        let desktops = auto::desktops();
+        let now = [stamp(desktops[0].into()), stamp(desktops[1].into()), stamp(arrivals::file())];
+        if now == self.desk_seen {
+            return;
+        }
+        if now[..2] != self.desk_seen[..2] {
+            let come = self.desk.look(&desktops, &self.new);
+            if !come.is_empty() && setup::icons_shown() == Some(false) {
+                arrivals::arrived(&come); // with the icons shown, everybody sees it on the desktop
+            }
+            self.load();
+        }
+        self.desk_seen = now;
+        self.new = New::load(&self.workspace);
+        self.set_moving(true);
+    }
+
+    /// Is there something new in this folder?
+    fn has_news(&self, dir: &Path) -> bool {
+        self.new.is_in(dir) || dir == paths().desktop && self.new.is_in(&paths().public_desktop)
+    }
+
+    /// Somebody has seen what is in there.
+    fn looked(&mut self, dir: &Path) {
+        self.new.looked(dir);
+        if dir == paths().desktop {
+            self.new.looked(&paths().public_desktop);
+        }
     }
 
     fn load_scenes(&mut self) {
@@ -649,7 +718,7 @@ impl Bar {
             if setup::is_running(setup::WALL_CLASS) {
                 setup::changed(setup::WALL_CLASS);
             } else {
-                setup::start(setup::WALL_CLASS);
+                setup::start(setup::Part::Wall);
             }
         });
         if i != self.scene {
@@ -807,6 +876,9 @@ impl Bar {
     }
 
     fn hide(&mut self) {
+        for dir in self.folders.iter().filter(|f| f.open).map(|f| f.path.clone()).collect::<Vec<_>>() {
+            self.looked(&dir);
+        }
         if !self.pinned {
             self.show.to = 0.0;
             self.stop_measuring();
@@ -1215,6 +1287,11 @@ impl Bar {
                     None => (t.glyph.to_string(), &f.icon, if lit { ink(1.0) } else { dim }),
                 };
                 self.surf.text(g, &mark, font, icon, c, 0.0);
+                if !open && self.has_news(&t.path) {
+                    // beside the name, or at the corner of the number while the bar is narrow
+                    self.surf.dot(lx - 9.0 * s, cy, 3.0 * s, fade(accent(1.0), a));
+                    self.surf.dot(ix + 14.0 * s, cy - 9.0 * s, 3.0 * s, fade(accent(1.0), 1.0 - a));
+                }
                 if a > 0.0 {
                     let name = rect(lx, r.top, rx - 64.0 * s, r.bottom);
                     self.surf.text(g, &t.label.to_uppercase(), &f.label, name, fade(fg, a), 0.6 * s);
@@ -1242,11 +1319,16 @@ impl Bar {
                 }
             }
             Row::Item(i, k) => {
-                let (name, _, is_dir) = &self.folders[*i].inside[*k];
+                let (name, path, is_dir) = &self.folders[*i].inside[*k];
+                let new = self.new.is(path);
+                if new {
+                    self.surf.dot(lx - 7.0 * s, cy, 3.0 * s, accent(a));
+                }
                 self.surf.fill(rect(ix - s, r.top, ix + s, r.bottom), accent(0.9 * a));
                 self.surf.line(ix + s, cy, ix + 10.0 * s, cy, paper(0.25 * a), 1.0);
                 let x = lx + 2.0 * s;
-                let (c1, c2) = if hovered { (ink(a), ink(a)) } else { (paper(0.45 * a), paper(0.72 * a)) };
+                let (c1, c2) =
+                    if hovered { (ink(a), ink(a)) } else { (paper(0.45 * a), paper(if new { a } else { 0.72 * a })) };
                 let at = rect(x - 2.0 * s, r.top, x + 14.0 * s, r.bottom);
                 self.surf.text(g, &glyph_of(name, *is_dir).to_string(), &f.icon_small, at, c1, 0.0);
                 self.surf.text(g, name, &f.small, rect(x + 22.0 * s, r.top, rx, r.bottom), c2, 0.0);
@@ -1502,6 +1584,13 @@ impl Bar {
         p.map(f).unwrap_or_default()
     }
 
+    /// In Explorer.
+    fn open_folder(&mut self, i: usize) -> Act {
+        let p = self.folders.get(i).map(|f| f.path.clone());
+        p.iter().for_each(|dir| self.looked(dir));
+        self.go(p, Act::Open)
+    }
+
     fn click(&mut self, g: &Gfx, row: &Row, x: f32) -> Act {
         match row {
             Row::Head | Row::UsageNote | Row::Program(_) => {}
@@ -1539,21 +1628,23 @@ impl Bar {
                     return Act::PutBack(record);
                 }
             }
-            Row::Tidy if self.wide.v > 0.5 => return Act::Tidy, // as above, not on the narrow bar
-            Row::Tidy => self.wide.to = 1.0,
+            Row::Tidy if self.wide.v <= 0.5 => self.wide.to = 1.0, // as above
+            Row::Tidy if self.moved.as_ref().is_some_and(|m| !m.stays.is_empty()) => return Act::Why,
+            Row::Tidy => return Act::Tidy,
             Row::Search => {
                 self.typing = true;
                 self.wide.to = 1.0;
                 self.set_moving(true);
                 return Act::Focus;
             }
-            Row::Folder(i) if self.on_button(x) => {
-                let p = self.folders.get(*i).map(|f| f.path.clone());
-                return self.go(p, Act::Open);
-            }
+            Row::Folder(i) if self.on_button(x) => return self.open_folder(*i),
             Row::Folder(i) => {
                 if let Some(f) = self.folders.get_mut(*i) {
                     f.open = !f.open;
+                    if !f.open {
+                        let dir = f.path.clone();
+                        self.looked(&dir);
+                    }
                     self.wide.to = 1.0;
                     self.load();
                 }
@@ -1574,10 +1665,7 @@ impl Bar {
 
     fn right_click(&mut self, row: &Row) -> Act {
         match row {
-            Row::Folder(i) => {
-                let p = self.folders.get(*i).map(|f| f.path.clone());
-                self.go(p, Act::Open)
-            }
+            Row::Folder(i) => self.open_folder(*i),
             Row::Item(i, k) => {
                 let p = self.folders.get(*i).and_then(|f| f.inside.get(*k)).map(|x| x.1.clone());
                 self.go(p, Act::Reveal)
@@ -1868,11 +1956,17 @@ pub fn dropped(h: HWND, at: Option<POINT>) {
 fn tidy_all() -> Moved {
     let set = Settings::load();
     let around = tidy::Around::here(&set.workspace);
-    let plan = tidy::scan(&paths().desktop, &around);
-    Moved::of(
-        plan.and_then(|p| setup::tidy_now(&p, &set.kinds(), &set.workspace, &mut |_, _| {})),
-        "into the Workspace",
-    )
+    let (kinds, more) = (set.kinds(), "into the Workspace");
+    match tidy::scan(&paths().desktop, &around) {
+        Ok(p) => {
+            let r = setup::tidy_now(&p, &kinds, &set.workspace, &mut |_, _| {});
+            let left_out = |k: tidy::Kind| format!("you left out: {}", k.label().to_lowercase());
+            let chosen = p.items.into_iter().filter(|i| !kinds.contains(&i.kind));
+            let more_stay = chosen.map(|i| tidy::Stay { why: left_out(i.kind), name: i.name });
+            Moved::of(r, more, p.stays.into_iter().chain(more_stay).collect())
+        }
+        Err(e) => Moved::of(Err(e), more, vec![]),
+    }
 }
 
 fn put_back(record: &Path) -> Moved {
@@ -1883,7 +1977,7 @@ fn put_back(record: &Path) -> Moved {
             let more = r.left.first().map_or("", |s| &s.why);
             Moved::new(format!("{} PUT BACK, {} NOT", r.moved, r.left.len()), more, None)
         }
-        Err(e) => Moved::of(Err(e), ""),
+        Err(e) => Moved::of(Err(e), "", vec![]),
     }
 }
 
@@ -1899,12 +1993,13 @@ fn run(h: HWND, act: Act) {
         Act::Tidy => {
             with(|a| a.bar.work(tidy_all));
         }
+        Act::Why => why(h),
         Act::PutBack(record) => {
             with(|a| a.bar.work(move || put_back(&record)));
         }
         Act::Move(dir, things) => {
             let name = dir.file_name().map(|n| split_number(&n.to_string_lossy()).1).unwrap_or_default();
-            let go = move || Moved::of(setup::drop_into(&dir, &things), &format!("into {name}"));
+            let go = move || Moved::of(setup::drop_into(&dir, &things), &format!("into {name}"), vec![]);
             with(|a| a.bar.work(go));
         }
         Act::PictureMenu(key) => {
@@ -1938,12 +2033,47 @@ fn popup(owner: HWND, items: &[(usize, &str, bool)]) -> i32 {
     }
 }
 
+/// What did not move, each with its reason; a click shows it in Explorer.
+fn why(h: HWND) {
+    const ROOM: usize = 15;
+    let stays = with(|a| a.bar.moved.as_ref().map(|m| m.stays.clone())).flatten().unwrap_or_default();
+    let line = |s: &tidy::Stay| {
+        let name: String = s.name.chars().take(48).collect();
+        let cut = if name.len() < s.name.len() { "..." } else { "" };
+        format!("{name}{cut}:  {}", s.why).replace('&', "&&") // one would underline the next letter
+    };
+    let lines: Vec<String> = stays.iter().take(ROOM).map(line).collect();
+    let more = format!("and {} more", stays.len().saturating_sub(ROOM));
+    let mut items: Vec<(usize, &str, bool)> = lines.iter().enumerate().map(|(i, l)| (10 + i, &**l, false)).collect();
+    if stays.len() > ROOM {
+        items.push((2, &more, false));
+    }
+    items.extend([(0, "", false), (1, "Tidy again", false), (2, "See every file...", false)]);
+    match popup(h, &items) {
+        1 => {
+            with(|a| a.bar.work(tidy_all));
+        }
+        2 => setup::open_window(Some("--tidy")),
+        n => {
+            let Some(s) = usize::try_from(n).ok().and_then(|n| n.checked_sub(10)).and_then(|i| stays.get(i)) else {
+                return;
+            };
+            let p = paths();
+            if let Some(at) = [&p.desktop, &p.public_desktop].map(|d| d.join(&s.name)).iter().find(|f| f.exists()) {
+                shell::reveal(at);
+            }
+        }
+    }
+}
+
 fn menu(h: HWND) {
     let Some((pinned, workspace)) = with(|a| (a.bar.pinned, a.bar.workspace.clone())) else { return };
+    let icons = setup::icons_shown();
     let items = [
         (1, "Open Workspace", false),
         (2, "Tidy the desktop...", false),
         (3, "Keep the bar visible", pinned),
+        (7, "Show desktop icons", icons == Some(true)),
         (4, "Settings...", false),
         (6, "How it works...", false),
         (0, "", false),
@@ -1958,7 +2088,18 @@ fn menu(h: HWND) {
         }
         4 => setup::open_window(None),
         6 => setup::open_window(Some("--guide")),
-        5 => unsafe { PostQuitMessage(0) },
+        7 => {
+            let Some(shown) = icons else { return };
+            std::thread::spawn(move || {
+                if !setup::show_icons(!shown) {
+                    log::note("Explorer did not switch the desktop icons");
+                }
+            });
+        }
+        5 => {
+            setup::icons_back(true); // with neither bar nor icons, nobody would find anything
+            unsafe { PostQuitMessage(0) }
+        }
         _ => {}
     }
 }
@@ -2009,6 +2150,7 @@ pub fn shot(open: &str, query: &str) -> Result<crate::wall::image::Img> {
     let g = Gfx::new()?;
     let mut b = Bar::new(&g, HWND::default())?;
     (b.folders, b.in_workspace) = read_folders(&b.workspace, &[]);
+    b.new = New::load(&b.workspace);
     let battery = usage::Battery { percent: 82, plugged: false, charging: false, left: Some(312) };
     let gb = |n: f64| (n * 1_073_741_824.0) as u64;
     b.now = usage::Now {
@@ -2158,7 +2300,7 @@ mod tests {
                 b.message(g, m, WPARAM(w), at);
             }
         };
-        match d.roll(47) {
+        match d.roll(48) {
             0..=9 => send(WM_MOUSEMOVE, 0),
             10..=14 => {
                 send(WM_MOUSEMOVE, 0);
@@ -2198,9 +2340,16 @@ mod tests {
                 b.drag.clear();
                 b.busy = d.roll(3) == 0;
                 let record = (d.roll(2) == 0).then(|| b.workspace.join("a record"));
-                b.moved = (d.roll(3) > 0).then(|| Moved::new("12 MOVED", "into the Workspace", record));
+                let stays = (0..d.roll(3)).map(|_| tidy::Stay { name: "A game".into(), why: "it runs".into() });
+                let moved = Moved { stays: stays.collect(), ..Moved::new("12 MOVED", "into the Workspace", record) };
+                b.moved = (d.roll(3) > 0).then_some(moved);
             }
             35 => b.newer = (d.roll(3) > 0).then(update::Version::long),
+            // something comes, or everything has been seen
+            46 => {
+                let all = b.folders.iter().flat_map(|f| f.inside.iter().map(|x| x.1.clone()));
+                b.new = New::of(&all.take(d.roll(90) as usize).collect::<Vec<_>>());
+            }
             _ => b.index.lock().unwrap().truncate(d.roll(60) as usize),
         }
         for _ in 0..d.roll(4) {
@@ -2263,6 +2412,37 @@ mod tests {
     }
 
     #[test]
+    fn a_dot_stays_until_somebody_has_looked() {
+        let (g, mut b) = bar("dots");
+        let docs = b.folders.iter().position(|f| f.label == "Docs").unwrap();
+        let desk = b.folders.iter().position(|f| f.label == "Desktop").unwrap();
+        let dir = b.folders[docs].path.clone();
+        let news = [dir.join("2026"), paths().desktop.join("New folder"), paths().public_desktop.join("App.lnk")];
+        b.show.snap(1.0);
+        let picture = |b: &mut Bar, wide: f32| {
+            b.wide.snap(wide);
+            b.render(&g);
+            b.surf.image().px
+        };
+        let (wide, narrow) = (picture(&mut b, 1.0), picture(&mut b, 0.0));
+        b.new = New::of(&news);
+        assert!(b.has_news(&dir) && b.has_news(&paths().desktop) && !b.has_news(&paths().downloads));
+        assert!(picture(&mut b, 1.0) != wide && picture(&mut b, 0.0) != narrow, "the dots can be seen");
+        // opening the list shows what is new; closing it, or the bar, means that it was seen
+        let row = Row::Folder(docs);
+        b.click(&g, &row, 100.0);
+        assert!(b.folders[docs].open && b.has_news(&dir));
+        b.click(&g, &row, 100.0);
+        assert!(!b.has_news(&dir) && b.has_news(&paths().desktop));
+        b.folders[desk].open = true;
+        b.hide();
+        assert!(!b.has_news(&paths().desktop), "both desktops are in one list");
+        b.new = New::of(&news);
+        assert!(matches!(b.right_click(&row), Act::Open(p) if p == dir) && !b.has_news(&dir));
+        finish(b);
+    }
+
+    #[test]
     fn a_double_click_on_undo_does_not_tidy_again() {
         let (g, mut b) = bar("undo");
         b.wide.snap(1.0);
@@ -2280,6 +2460,35 @@ mod tests {
         assert!(matches!(b.click(&g, &Row::Tidy, undo), Act::Tidy));
         b.wide.snap(0.0);
         assert!(matches!(b.click(&g, &Row::Tidy, tidy), Act::None));
+        finish(b);
+    }
+
+    #[test]
+    fn what_stays_is_said() {
+        let report = |moved, left: &[&str]| {
+            let left = left.iter().map(|n| tidy::Stay { name: n.to_string(), why: "it is open".into() }).collect();
+            Ok(tidy::Report { moved, left, record: (moved > 0).then(|| "a record".into()), ..Default::default() })
+        };
+        let game = || vec![tidy::Stay { name: "Game".into(), why: "there is a program inside".into() }];
+        let said = |m: &Moved| format!("{} / {} / {}", m.text, m.more, m.stays.len());
+        assert_eq!(said(&Moved::of(report(3, &[]), "into Docs", vec![])), "3 MOVED / INTO DOCS / 0");
+        assert_eq!(said(&Moved::of(report(3, &[]), "", game())), "3 MOVED / 1 STAYS: CLICK TO SEE WHY / 1");
+        assert_eq!(said(&Moved::of(report(3, &["a", "b"]), "", game())), "3 MOVED / 3 STAY: CLICK TO SEE WHY / 3");
+        assert_eq!(said(&Moved::of(report(0, &[]), "", vec![])), "ALREADY TIDY / NOTHING HAD TO MOVE / 0");
+        assert_eq!(said(&Moved::of(report(0, &[]), "", game())), "ALREADY TIDY / 1 STAYS: CLICK TO SEE WHY / 1");
+        assert_eq!(said(&Moved::of(report(0, &["a"]), "", vec![])), "NOT MOVED / IT IS OPEN / 1");
+        assert_eq!(said(&Moved::of(report(0, &["a"]), "", game())), "NOT MOVED / 2 STAY: CLICK TO SEE WHY / 2");
+
+        let (g, mut b) = bar("why");
+        b.wide.snap(1.0);
+        b.render(&g);
+        let (tidy, undo) = (b.panel.left + 90.0 * b.s, b.panel.right - 30.0 * b.s);
+        let ago = Instant::now() - Duration::from_millis(2000);
+        b.moved = Some(Moved { at: ago, ..Moved::of(report(3, &["a"]), "", game()) });
+        assert!(matches!(b.click(&g, &Row::Tidy, tidy), Act::Why));
+        assert!(matches!(b.click(&g, &Row::Tidy, undo), Act::PutBack(_)));
+        b.moved = Some(Moved { at: ago, ..Moved::of(report(3, &[]), "", vec![]) });
+        assert!(matches!(b.click(&g, &Row::Tidy, tidy), Act::Tidy));
         finish(b);
     }
 

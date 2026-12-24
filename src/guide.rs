@@ -65,9 +65,10 @@ fn places(workspace: &Path) -> Vec<Entry> {
     ]
 }
 
-const USE: [(&str, &str); 10] = [
+const USE: [(&str, &str); 11] = [
     ("OPEN THE SIDE BAR", "Push the mouse against the left edge of the screen. The bar slides in, and away again when you leave it."),
     ("LOOK INSIDE A FOLDER", "Click its name to see what is in it, then click a file to open it. Right-click a folder to open it in Explorer, or a file to show it there. This PC and the Recycle Bin are below the folders."),
+    ("FIND WHAT IS NEW", "A dot beside a folder means that something has arrived there. Open the folder in the side bar and it goes. With the desktop icons hidden, that is where a new folder or file on the desktop shows up: under Desktop."),
     ("PUT SOMETHING IN A FOLDER", "Drag it to the left edge of the screen, wait for the side bar, and drop it on the folder. It is moved, not copied."),
     ("SEE HOW BUSY THE PC IS", "Processor, graphics chip, memory and battery are under the date. Click a number to see which programs use most of it; right-click for Task Manager."),
     ("SEARCH", "Click the magnifier and type. It finds your apps and everything in the Workspace; Enter opens the first match, Esc clears it."),
@@ -78,14 +79,16 @@ const USE: [(&str, &str); 10] = [
     ("OPEN THIS WINDOW", "Find Deskslab in the Start menu, or right-click the top of the side bar and choose Settings."),
 ];
 
-const QUESTIONS: [(&str, &str); 8] = [
+const QUESTIONS: [(&str, &str); 10] = [
     ("ARE MY FILES COPIED OR DELETED?", "Neither. They move to another folder on the same drive. Nothing is overwritten, and every move is written down first so it can be undone."),
+    ("WHERE ARE MY DESKTOP ICONS?", "Hidden, not gone: they are under Desktop in the side bar. To have them back, right-click the top of the side bar and choose Show desktop icons. Deskslab does not hide them again after that."),
+    ("WHY DO THIS PC AND THE RECYCLE BIN STAY?", "They are part of Windows, not files, so they can't be moved. The side bar has both, and Hide desktop icons takes them out of sight."),
     ("DOES IT SORT NEW FILES BY ITSELF?", "Only if you switch on Keep it tidy. Then new things move once you have left them alone for 10 minutes; a new folder also waits for a name and something in it. What was there before stays, and so does what you put back."),
-    ("WHY DID SOMETHING STAY ON THE DESKTOP?", "Programs, files in use and things a shortcut points to could stop working if they moved. Some app shortcuts belong to all users of the PC, and Windows lets only an administrator move those. The list before tidying gives the reason for each."),
+    ("WHY DID SOMETHING STAY ON THE DESKTOP?", "Programs, files in use and things a shortcut points to could stop working if they moved. Some app shortcuts belong to all users of the PC, and Windows lets only an administrator move those. After tidying, click the line in the side bar to see the reason for each. If something in a folder is open, close it and tidy again."),
     ("DOES IT SLOW THE PC DOWN?", "No. The wallpaper draws only while you can see the desktop. Behind a maximised window, on battery saver or with the screen locked it stops completely."),
     ("WHY IS THE WALLPAPER NOT MOVING?", "Some motion is slow, or comes now and then, like a blink. It also rests on battery saver and over remote desktop. On a PC without a suitable graphics chip it is a still picture."),
     ("DOES IT GO ONLINE?", "Only for the update notice. At each start, twice a day and when you click, it asks GitHub for the number of the latest version; nothing about you is sent, and nothing is downloaded. Switch it off on the first page and Deskslab never goes online."),
-    ("WHAT HAPPENS IF I REMOVE IT?", "The program, its settings and the wallpaper go, and your old desktop picture comes back. The Workspace and your files stay, or return to the desktop first if you choose that."),
+    ("WHAT HAPPENS IF I REMOVE IT?", "The program, its settings and the wallpaper go, and your old desktop picture and icons come back. The Workspace and your files stay, or return to the desktop first if you choose that."),
     ("CAN I CHANGE THE WORKSPACE?", "Add, rename and remove folders inside it as you like. To move the Workspace itself, follow the steps in the manual."),
 ];
 
