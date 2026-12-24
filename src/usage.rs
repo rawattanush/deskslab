@@ -222,7 +222,11 @@ impl Gpu {
                 g.engines.extend((0..n).map(|i| (d.luid, i)));
             }
         }
-        g.ran = g.engines.iter().map(|&(l, i)| engine_time(l, i, HANDLE::default()).unwrap_or(0)).collect();
+        let ran: Vec<_> = g.engines.iter().map(|&(l, i)| engine_time(l, i, HANDLE::default())).collect();
+        // sometimes Windows says nothing about the chip as a whole, only about single programs: `ran` stays empty then
+        if ran.iter().any(|t| t.is_some()) {
+            g.ran = ran.into_iter().map(|t| t.unwrap_or(0)).collect();
+        }
         g.at = Instant::now();
         g
     }
@@ -232,23 +236,19 @@ impl Gpu {
         self.engines
             .iter()
             .zip(&self.ran)
-            .map(
-                |(&(l, i), &ran)| {
-                    if ran == 0 && self.turn % 5 != 0 {
-                        Some(0)
-                    } else {
-                        engine_time(l, i, HANDLE::default())
-                    }
-                },
-            )
+            .map(|(&(l, i), &ran)| {
+                let asleep = (ran == 0).then_some(0);
+                let ask = || engine_time(l, i, HANDLE::default());
+                asleep.filter(|_| self.turn % 5 != 0).or_else(ask).or(asleep)
+            })
             .collect()
     }
 
     /// Like Task Manager: the chip is as busy as its busiest engine.
     fn read(&mut self) -> Option<f32> {
         self.turn += 1;
-        if self.engines.is_empty() && self.turn % 10 != 0 {
-            return None; // no chip; one can still appear, with a new driver
+        if self.ran.is_empty() && self.turn % 10 != 0 {
+            return None; // no chip, or no answer; that can still change, for example with a new driver
         }
         let begun = Instant::now();
         let span = begun.duration_since(self.at).as_nanos() as f64 / 100.0;
@@ -356,6 +356,13 @@ struct GpuTimes {
     each: HashMap<Key, Vec<i64>>,
 }
 
+/// How much of the time that is, in percent. A little too much is a matter of when each was asked; a lot is a mistake.
+fn share(used: i64, of: f64) -> f64 {
+    let p = 100.0 * used as f64 / of;
+    debug_assert!(p < 130.0, "{p} %");
+    p.min(100.0)
+}
+
 impl Apps {
     fn new(gpu: Option<&Gpu>) -> Self {
         let mut a = Self {
@@ -403,6 +410,7 @@ impl Apps {
                 .unwrap_or_else(|| file_of(key.0).unwrap_or_else(|| image.to_string()).to_lowercase().into());
             files.insert(key, file.clone());
             let s = sums.entry(file).or_default();
+            let was_here = was.cpu.contains_key(&key);
             s.cpu += t - was.cpu.get(&key).copied().unwrap_or(0);
             s.ram += p.private_set;
             if what == What::Gpu {
@@ -414,8 +422,9 @@ impl Apps {
                     // without an earlier look there is nothing to compare with
                     let old = was.each.get(&key);
                     s.gpu.resize(s.gpu.len().max(now.len()), 0);
+                    let before = if was_here { None } else { Some(0) }; // all a new process has used is since then
                     for (i, v) in now.iter().enumerate() {
-                        s.gpu[i] += v - old.and_then(|o| o.get(i)).copied().unwrap_or(0);
+                        s.gpu[i] += old.and_then(|o| o.get(i)).copied().or(before).map_or(0, |o| v - o);
                     }
                 }
                 each.insert(key, now);
@@ -424,7 +433,9 @@ impl Apps {
         if what == What::Gpu {
             // Windows keeps its own desktop process closed to others: it is what the rest does not explain
             let mut rest: Vec<i64> = match &was.gpu {
-                Some(w) if w.all.len() == all.len() => all.iter().zip(&w.all).map(|(a, b)| a - b).collect(),
+                Some(w) if w.all.len() == all.len() => {
+                    all.iter().zip(&w.all).map(|(a, b)| if *b == 0 { 0 } else { a - b }).collect()
+                }
                 _ => vec![],
             };
             for s in sums.values() {
@@ -442,8 +453,8 @@ impl Apps {
             .into_iter()
             .map(|(file, s)| {
                 let value = match what {
-                    What::Cpu => (100.0 * s.cpu as f64 / span / cores).min(100.0),
-                    What::Gpu => (100.0 * s.gpu.iter().copied().max().unwrap_or(0) as f64 / span).min(100.0),
+                    What::Cpu => share(s.cpu, span * cores),
+                    What::Gpu => share(s.gpu.iter().copied().max().unwrap_or(0), span),
                     _ => s.ram as f64,
                 };
                 (file, value)
@@ -954,6 +965,7 @@ mod tests {
     /// Programs starting and ending all the time while every list is open.
     #[test]
     fn programs_come_and_go() {
+        use std::os::windows::process::CommandExt;
         let stop = Arc::new(AtomicBool::new(false));
         let makers: Vec<_> = (0..3)
             .map(|_| {
@@ -963,6 +975,7 @@ mod tests {
                     while !s.load(Relaxed) {
                         if std::process::Command::new(system_folder().join("where.exe"))
                             .arg("/?")
+                            .creation_flags(0x0800_0000) // no window: Windows would open a terminal for each
                             .stdout(std::process::Stdio::null())
                             .stderr(std::process::Stdio::null())
                             .status()
