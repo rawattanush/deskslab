@@ -363,13 +363,13 @@ fn close_windows() {
     }
 }
 
-fn spawn(exe: &Path, arg: &str) -> io::Result<()> {
+pub fn spawn(exe: &Path, arg: &str) -> io::Result<()> {
     let dir = exe.parent().unwrap_or(Path::new("."));
     std::process::Command::new(exe).arg(arg).current_dir(dir).spawn().map(|_| ())
 }
 
 /// Was this process given administrator rights? Setup does not need them, and the parts should not inherit them.
-fn elevated() -> bool {
+pub fn elevated() -> bool {
     unsafe {
         let mut token = HANDLE::default();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
@@ -557,7 +557,8 @@ const ASIDE: &str = "deskslab-old-";
 
 /// Delete program files that were still running when they were set aside.
 fn sweep() {
-    for e in fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten() {
+    let places = [std::env::temp_dir(), paths().install.clone()]; // the two that `set_aside` uses
+    for e in places.iter().filter_map(|d| fs::read_dir(d).ok()).flatten().flatten() {
         let name = e.file_name();
         let name = name.to_string_lossy();
         if name.starts_with(ASIDE) && name.ends_with(".tmp") && e.file_type().is_ok_and(|t| t.is_file()) {
@@ -671,6 +672,11 @@ pub fn install(c: &Choices, tell: &mut dyn FnMut(Step, State)) -> std::result::R
         }
     }
     tell(Step::Start, if ok { State::Done } else { State::Skipped });
+    if updating {
+        sweep();
+        let n = crate::wall::clear_outdated();
+        log::note(&format!("cleared {n} old wallpaper files"));
+    }
     out.notes.iter().for_each(|n| log::note(n));
     log::note("setup finished");
     Ok(out)
@@ -687,8 +693,9 @@ pub fn tidy_now(
     progress: &mut dyn FnMut(usize, usize),
 ) -> io::Result<tidy::Report> {
     let p = paths();
-    let r = tidy::run(plan, &|k| kinds.contains(&k), &p.desktop, workspace, &records(), progress)?;
+    let r = tidy::run(plan, &|k| kinds.contains(&k), (&p.desktop, &p.public_desktop), workspace, &records(), progress)?;
     shell::refresh(&p.desktop);
+    shell::refresh(&p.public_desktop);
     note_report("tidied the desktop", &r);
     Ok(r)
 }
@@ -702,8 +709,9 @@ fn note_report(what: &str, r: &tidy::Report) {
 pub fn put_back(progress: &mut dyn FnMut(usize, usize)) -> Option<io::Result<tidy::Report>> {
     let p = paths();
     let rec = tidy::open_records(&records()).into_iter().next()?;
-    let r = tidy::undo(&rec, &p.desktop, progress);
+    let r = tidy::undo(&rec, (&p.desktop, &p.public_desktop), progress);
     shell::refresh(&p.desktop);
+    shell::refresh(&p.public_desktop);
     if let Ok(r) = &r {
         note_report("put the desktop back", r);
     }

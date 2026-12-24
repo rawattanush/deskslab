@@ -13,12 +13,22 @@ you for it.
 ## What Deskslab can and can't do
 
 - It runs with your normal rights, never as administrator, and installs no driver or service.
-- It opens no network connections and contains no updater.
+- It never downloads or installs anything. Its only network connection is the [update notice](PRIVACY.md#the-update-notice):
+  one question a day to a fixed address on github.com over HTTPS, in a separate process that ends right after. All it takes
+  from the answer is a version number, and only if it is a release of this project. A click on the notice opens this
+  project's download page, an address that is built into the program. With the switch off, it never goes online.
 - It never deletes your files. Undo records are checked, so an altered one can't move things out of the Workspace to
   anywhere but the desktop.
-- Windows loads its libraries from `System32` only, so a planted DLL next to the download is ignored.
+- Windows loads its libraries from `System32` only, so a planted DLL next to the download is ignored. In 1.0.0 this did
+  not cover libraries that other libraries ask for; since 1.1.0 it does, and every build is tested with a fake of each.
 - The program is built with control flow guard, shadow stacks and overflow checks, and has one dependency: Microsoft's
   bindings to the Windows API.
+
+## Get it from here only
+
+The one place to download Deskslab is [this project's releases page](https://github.com/rawattanush/deskslab/releases). It
+is not in any store or on any download site, and nobody will ever send it to you. Deskslab itself never shows a pop-up that
+asks you to install something; the update notice is a line in its side bar and window, and it leads to that page.
 
 ## Check your download
 

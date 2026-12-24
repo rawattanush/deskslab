@@ -8,10 +8,11 @@
 //!   shortcut points at, keys, virtual disks, links, hidden and system files.
 
 use crate::paths::{self, within};
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use windows::core::PCWSTR;
 use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
@@ -69,12 +70,6 @@ impl Kind {
             Kind::Shortcuts => "Shortcuts",
         }
     }
-
-    /// Project folders can hold full paths to themselves, and people look for app icons on the desktop, so those
-    /// two move only when asked for.
-    pub fn on_by_default(self) -> bool {
-        !matches!(self, Kind::Projects | Kind::Shortcuts)
-    }
 }
 
 /// The folders a new Workspace starts with.
@@ -84,6 +79,8 @@ pub const FOLDERS: [&str; 6] = ["01 Projects", "02 Docs", "03 Images", "04 Media
 pub struct Item {
     pub name: String,
     pub kind: Kind,
+    /// It is on the desktop that all users of the PC share, not in this user's own Desktop folder.
+    pub shared: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -113,6 +110,10 @@ pub struct Around {
     pub targets: Vec<PathBuf>,
     /// Folders that must not move: Documents, the Workspace, Deskslab itself, ...
     pub keep: Vec<PathBuf>,
+    /// The desktop all users of the PC share. Many installers put their shortcut there.
+    pub shared: PathBuf,
+    /// Nobody else has an account here, so a shared shortcut is not missed by anyone.
+    pub alone: bool,
 }
 
 impl Around {
@@ -120,10 +121,13 @@ impl Around {
     pub fn here(workspace: &Path) -> Self {
         let p = paths::paths();
         let mut targets = vec![];
-        for (dir, depth) in
-            [(&p.desktop, 0), (&p.public_desktop, 0), (&p.start_menu, 4), (&p.common_start_menu, 4), (&p.pinned, 4)]
-        {
-            crate::shell::shortcut_targets(dir, depth, &mut targets);
+        for dir in [&p.desktop, &p.public_desktop] {
+            crate::shell::shortcut_targets(dir, 0, &mut targets);
+        }
+        // the ones an earlier tidy has put away still have to work
+        let tidied = workspace.join(Kind::Shortcuts.folder());
+        for dir in [&p.start_menu, &p.common_start_menu, &p.pinned, &tidied] {
+            crate::shell::shortcut_targets(dir, 4, &mut targets);
         }
         if let Some(path) = std::env::var_os("PATH") {
             targets.extend(std::env::split_paths(&path));
@@ -133,7 +137,8 @@ impl Around {
         keep.extend([p.install.clone(), p.data.clone(), workspace.to_path_buf()]);
         keep.extend(p.personal.clone());
         keep.extend(std::env::current_exe());
-        Self { running: crate::shell::running_programs(), targets, keep }
+        let alone = p.sandbox || crate::shell::only_user();
+        Self { running: crate::shell::running_programs(), targets, keep, shared: p.public_desktop.clone(), alone }
     }
 }
 
@@ -151,6 +156,11 @@ pub fn scan(desktop: &Path, around: &Around) -> io::Result<Plan> {
             });
             continue;
         };
+        if name.ends_with(['.', ' ']) {
+            // most of Windows drops these at the end of a name, and would then find another file or none
+            plan.stays.push(Stay { name, why: "its name ends in a dot or a space".into() });
+            continue;
+        }
         let Ok(md) = fs::symlink_metadata(e.path()) else { continue };
         if md.file_attributes() & HIDDEN_OR_SYSTEM == 0 {
             entries.push((name, e.path(), md));
@@ -176,11 +186,46 @@ pub fn scan(desktop: &Path, around: &Around) -> io::Result<Plan> {
             file_kind(&name, &programs)
         };
         match verdict {
-            Ok(kind) => plan.items.push(Item { name, kind }),
+            Ok(kind) => plan.items.push(Item { name, kind, shared: false }),
             Err(why) => plan.stays.push(Stay { name, why: why.into() }),
         }
     }
+    scan_shared(around, &mut plan);
     Ok(plan)
+}
+
+/// Shortcuts on the shared desktop look like any other, so they are either moved too or listed with the reason.
+fn scan_shared(around: &Around, plan: &mut Plan) {
+    let mut names: Vec<String> = fs::read_dir(&around.shared)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.metadata().is_ok_and(|m| m.is_file() && m.file_attributes() & HIDDEN_OR_SYSTEM == 0))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| is_shortcut(n))
+        .collect();
+    names.sort_by_key(|n| n.to_lowercase());
+    // moving it back later needs the right to add files there
+    let open_to_us = may(&around.shared, FILE_ADD_FILE);
+    for name in names {
+        if !around.alone {
+            plan.stays.push(Stay { name, why: "other users of this PC share it".into() });
+        } else if !open_to_us || !may(&around.shared.join(&name), DELETE) {
+            plan.stays.push(Stay { name, why: "shared shortcut: only an administrator can move it".into() });
+        } else {
+            plan.items.push(Item { name, kind: Kind::Shortcuts, shared: true });
+        }
+    }
+}
+
+const FILE_ADD_FILE: u32 = 0x2;
+const DELETE: u32 = 0x1_0000;
+
+/// Would Windows let us do this? Asks for the right and gives it straight back; nothing is changed.
+fn may(path: &Path, right: u32) -> bool {
+    const SHARE_ALL: u32 = 7;
+    const FOLDERS_TOO: u32 = 0x0200_0000; // FILE_FLAG_BACKUP_SEMANTICS
+    File::options().access_mode(right).share_mode(SHARE_ALL).custom_flags(FOLDERS_TOO).open(path).is_ok()
 }
 
 fn ext(name: &str) -> String {
@@ -235,7 +280,11 @@ fn file_kind(name: &str, programs: &[String]) -> Result<Kind, &'static str> {
         | "wav" | "flac" | "m4a" | "aac" | "ogg" | "opus" | "wma" | "mid" | "midi" => Kind::Media,
         "py" | "ipynb" | "js" | "mjs" | "ts" | "tsx" | "jsx" | "c" | "h" | "cpp" | "hpp" | "cc" | "cs" | "java"
         | "rs" | "go" | "rb" | "php" | "swift" | "kt" | "sql" | "json" | "xml" | "yml" | "yaml" | "toml" | "r"
-        | "css" | "scss" | "sh" | "ps1" | "lua" | "dart" | "vue" | "svelte" => Kind::Code,
+        | "css" | "scss" | "sass" | "less" | "sh" | "ps1" | "lua" | "dart" | "vue" | "svelte" | "astro" | "cxx"
+        | "hxx" | "cu" | "kts" | "scala" | "clj" | "groovy" | "fs" | "vb" | "pl" | "hs" | "ex" | "exs" | "erl"
+        | "jl" | "zig" | "nim" | "f90" | "asm" | "ino" | "pde" | "m" | "sce" | "sci" | "sol" | "prisma" | "graphql" => {
+            Kind::Code
+        }
         "zip" | "rar" | "7z" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "iso" | "msi" | "msix" | "msixbundle" | "appx"
         | "appxbundle" | "cab" | "apk" => Kind::Installers,
         _ if !programs.is_empty() => return Err("it may belong to a program on the desktop"),
@@ -250,8 +299,7 @@ fn folder_kind(name: &str, path: &Path, names: &[String]) -> Result<Kind, &'stat
             return Ok(Kind::Docs);
         }
     }
-    let mut budget = 3000;
-    match look_inside(path, 2, &mut budget) {
+    match look_inside(path) {
         Ok(Inside::Project) => Ok(Kind::Projects),
         Ok(Inside::Program) => Err("there is a program inside"),
         Ok(Inside::Plain) => Ok(Kind::Folders),
@@ -259,60 +307,181 @@ fn folder_kind(name: &str, path: &Path, names: &[String]) -> Result<Kind, &'stat
     }
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Debug)]
 enum Inside {
     Plain,
     Project,
     Program,
 }
 
-fn look_inside(dir: &Path, levels: u32, budget: &mut u32) -> io::Result<Inside> {
-    const PROJECT: [&str; 17] = [
+/// How far down to look, and at how many names at most. The upper levels come first.
+const LEVELS: usize = 4;
+const NAMES: usize = 5000;
+
+/// Files and folders that only a software project has.
+fn marks_project(name: &str) -> bool {
+    const NAMES: [&str; 51] = [
         ".git",
         ".hg",
         ".svn",
+        ".gitignore",
+        ".idea",
         ".venv",
         "venv",
+        "pyvenv.cfg",
+        "__pycache__",
+        ".ipynb_checkpoints",
         "node_modules",
         "package.json",
+        "tsconfig.json",
+        "deno.json",
+        "angular.json",
         "cargo.toml",
         "pyproject.toml",
         "requirements.txt",
+        "setup.py",
+        "manage.py",
+        "pipfile",
+        "poetry.lock",
+        "uv.lock",
+        "environment.yml",
         "cmakelists.txt",
         "makefile",
+        "meson.build",
         "go.mod",
         "pom.xml",
+        "build.xml",
+        "nbproject",
         "build.gradle",
         "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+        "build.sbt",
         "pubspec.yaml",
+        "composer.json",
+        "gemfile",
+        "mix.exs",
+        "package.swift",
+        "platformio.ini",
+        "project.godot",
+        "dockerfile",
+        "docker-compose.yml",
+        "docker-compose.yaml",
+        "compose.yml",
+        "compose.yaml",
+        "vite.config.js",
+        "vite.config.ts",
+        "next.config.js",
     ];
-    let (mut found, mut below) = (Inside::Plain, vec![]);
-    for e in fs::read_dir(dir)?.flatten() {
-        if *budget == 0 {
-            break;
-        }
-        *budget -= 1;
-        let name = e.file_name().to_string_lossy().to_lowercase();
-        let x = ext(&name);
-        if PROJECT.contains(&name.as_str()) || matches!(x.as_str(), "sln" | "csproj" | "vcxproj" | "uproject") {
-            return Ok(Inside::Project);
-        }
-        if (x == "exe" && !is_installer(&name)) || x == "dll" {
-            found = Inside::Program;
-        }
-        if e.file_type().is_ok_and(|t| t.is_dir()) {
-            below.push(e.path());
-        }
-    }
-    if levels > 1 && found == Inside::Plain {
-        for d in below {
-            // a folder of projects is itself just a folder; a program one level down still counts
-            if let Ok(Inside::Program) = look_inside(&d, levels - 1, budget) {
-                return Ok(Inside::Program);
+    NAMES.contains(&name)
+        || matches!(
+            ext(name).as_str(),
+            "sln" | "slnx" | "csproj" | "vbproj" | "fsproj" | "vcxproj" | "uproject" | "xcodeproj" | "iml"
+        )
+}
+
+/// The file a small project usually starts from, such as `main.py` or `index.html`.
+fn starts_project(name: &str) -> bool {
+    matches!(stem(name), "main" | "app" | "index" | "server" | "train" | "run")
+        && (is_source(name) || ext(name) == "html")
+}
+
+/// A file with program text in it. Settings and data have endings of their own that prove nothing.
+fn is_source(name: &str) -> bool {
+    file_kind(name, &[]) == Ok(Kind::Code)
+        && !matches!(ext(name).as_str(), "json" | "xml" | "yml" | "yaml" | "toml" | "sql" | "ps1")
+}
+
+/// Documents, pictures, music: what an ordinary folder is made of. A readme says nothing either way.
+fn is_personal(name: &str) -> bool {
+    ext(name) != "md" && matches!(file_kind(name, &[]), Ok(Kind::Docs | Kind::Images | Kind::Media))
+}
+
+/// Tell what a folder is by what is in it, never by what it is called. Only names are read, not contents.
+fn look_inside(top: &Path) -> io::Result<Inside> {
+    // per level: project marks, source files, personal files
+    let (mut marks, mut code, mut own) = ([0usize; LEVELS], [0usize; LEVELS], [0usize; LEVELS]);
+    let (mut starts, mut sources, mut programs) = (false, vec![], vec![]);
+    let mut seen = 0;
+    let mut queue = VecDeque::from([(top.to_path_buf(), 0usize, false)]);
+    while let Some((dir, level, in_project)) = queue.pop_front() {
+        let list = match fs::read_dir(&dir) {
+            Ok(l) => l,
+            Err(e) if level == 0 => return Err(e),
+            Err(_) => continue,
+        };
+        let inside = |n: &str| dir.file_name().is_some_and(|d| d.eq_ignore_ascii_case(n));
+        let assets = ["assets", "public", "static", "data", "dataset", "datasets"].iter().any(|n| inside(n));
+        let (mut below, mut marks_here, mut own_here) = (vec![], 0, 0);
+        let (mut code_here, mut compiled, mut programs_here) = (0, false, vec![]);
+        for e in list.flatten() {
+            if seen == NAMES {
+                break;
+            }
+            seen += 1;
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            if marks_project(&name) {
+                marks_here += 1;
+            }
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                // what tools put there is not the owner's work, and holds programs of its own
+                let made_by_tools = name.starts_with('.')
+                    || name.ends_with("_files")
+                    || matches!(name.as_str(), "node_modules" | "venv" | "__pycache__" | "site-packages");
+                if level + 1 < LEVELS && !made_by_tools {
+                    if e.path().join("pyvenv.cfg").is_file() {
+                        marks_here += 1; // a Python environment under another name
+                    } else {
+                        below.push(e.path());
+                    }
+                }
+            } else if is_source(&name) {
+                code_here += 1;
+                sources.push(stem(&name).to_string());
+                starts |= level == 0 && starts_project(&name);
+                compiled |=
+                    matches!(ext(&name).as_str(), "c" | "cpp" | "cc" | "cxx" | "cs" | "go" | "rs" | "f90" | "asm");
+            } else if (ext(&name) == "exe" && !is_installer(&name)) || ext(&name) == "dll" {
+                programs_here.push(name);
+            } else {
+                starts |= level == 0 && starts_project(&name);
+                own_here += usize::from(is_personal(&name) && !(assets && level > 0));
             }
         }
+        marks[level] += marks_here;
+        code[level] += code_here;
+        // main.exe or output.exe next to main.cpp, and what is inside a project further down, was built there and is not a
+        // program somebody installed
+        programs_here.retain(|p| !(compiled && ext(p) == "exe"));
+        if !in_project && !(level > 0 && marks_here > 0 && code_here > 0) {
+            programs.extend(programs_here.into_iter().map(|p| (level, p)));
+        }
+        // a project's own data and papers, however many, don't speak against it
+        let in_project = in_project || (level > 0 && marks_here > 0);
+        if !in_project {
+            own[level] += own_here;
+        }
+        queue.extend(below.into_iter().map(|d| (d, level + 1, in_project)));
     }
-    Ok(found)
+    programs.retain(|(_, p): &(usize, String)| !sources.iter().any(|s| s == stem(p))); // built from a source elsewhere
+
+    let program_on_top = programs.iter().any(|p| p.0 == 0);
+    if marks[0] > 0 && (!program_on_top || code[0] > 0) {
+        return Ok(Inside::Project);
+    }
+    if programs.iter().any(|p| p.0 < 2) {
+        return Ok(Inside::Program);
+    }
+    if starts || code[0] > 0 && code[0] * 3 >= own[0] {
+        return Ok(Inside::Project);
+    }
+    // further down, as in "Game\Binaries\Win64" or an unpacked compiler; one stray tool among many papers is not enough
+    if programs.len() * 10 > own.iter().sum() {
+        return Ok(Inside::Program);
+    }
+    // the code is further down, as in "frontend" and "backend": a project, unless it is mostly somebody's papers
+    let deep = code.iter().sum::<usize>() + 5 * marks.iter().sum::<usize>();
+    Ok(if deep > 0 && deep >= own.iter().sum() { Inside::Project } else { Inside::Plain })
 }
 
 // ------------------------------------------------------------------ the Workspace
@@ -345,9 +514,13 @@ pub fn choose_workspace(desktop: &Path, saved: &Path) -> PathBuf {
         .unwrap_or(first)
 }
 
-/// Create the Workspace and its folders; returns the ones that are new.
+/// Create the Workspace and its folders; returns the ones that are new. In a Workspace that has anything in it no folder
+/// is made: its owner may have renamed or removed some on purpose. `run` makes the ones it needs.
 pub fn make_workspace(workspace: &Path) -> io::Result<Vec<PathBuf>> {
     let mut made = vec![];
+    if fs::read_dir(workspace).is_ok_and(|mut d| d.next().is_some()) {
+        return Ok(made);
+    }
     for dir in [workspace.to_path_buf()].into_iter().chain(FOLDERS.iter().map(|f| workspace.join(f))) {
         if !dir.is_dir() {
             fs::create_dir(&dir)?;
@@ -376,12 +549,15 @@ pub struct Report {
 const HEADER: &str = "deskslab tidy record 1";
 const OPEN: &str = "tidy";
 const DONE: &str = "undone";
+/// The first word of a line in the record: moved from the user's own desktop, or from the shared one.
+const MOVE: &str = "move";
+const SHARED: &str = "shared";
 
 /// Move the chosen kinds into the Workspace.
 pub fn run(
     plan: &Plan,
     chosen: &dyn Fn(Kind) -> bool,
-    desktop: &Path,
+    (desktop, shared): (&Path, &Path),
     workspace: &Path,
     records: &Path,
     progress: &mut dyn FnMut(usize, usize),
@@ -400,8 +576,9 @@ pub fn run(
             fs::create_dir(&dir)?;
             record.line(&["made", &dir.to_string_lossy()])?;
         }
-        match move_free(&desktop.join(&item.name), &dir, &item.name, &mut |to| {
-            record.line(&["move", &item.name, &to.to_string_lossy()])
+        let (from, word) = if item.shared { (shared, SHARED) } else { (desktop, MOVE) };
+        match move_free(&from.join(&item.name), &dir, &item.name, &mut |to| {
+            record.line(&[word, &item.name, &to.to_string_lossy()])
         })? {
             Ok(_) => report.moved += 1,
             Err(why) => report.left.push(Stay { name: item.name.clone(), why }),
@@ -415,18 +592,20 @@ pub fn run(
 }
 
 /// Put back everything from one record. What can't go back now stays in the record, to try again later.
-pub fn undo(record: &Path, desktop: &Path, progress: &mut dyn FnMut(usize, usize)) -> io::Result<Report> {
+pub fn undo(
+    record: &Path,
+    (desktop, shared): (&Path, &Path),
+    progress: &mut dyn FnMut(usize, usize),
+) -> io::Result<Report> {
     let text = fs::read_to_string(record)?;
     if text.lines().next() != Some(HEADER) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "not a tidy record"));
     }
-    let (mut moves, mut made): (Vec<(&str, &str)>, Vec<PathBuf>) = (vec![], vec![]);
+    let (mut moves, mut made): (Vec<(&str, &str, &str)>, Vec<PathBuf>) = (vec![], vec![]);
     for l in text.lines().skip(1) {
         match l.split('\t').collect::<Vec<_>>()[..] {
-            // a plain name only: a damaged record must not send anything outside the desktop
-            ["move", name, to] if Path::new(name).components().count() == 1 && !name.contains("..") => {
-                moves.push((name, to))
-            }
+            // a damaged record must not send anything outside the desktop
+            [word @ (MOVE | SHARED), name, to] if is_plain(name) => moves.push((word, name, to)),
             ["made", dir] => made.push(dir.into()),
             _ => {}
         }
@@ -434,17 +613,18 @@ pub fn undo(record: &Path, desktop: &Path, progress: &mut dyn FnMut(usize, usize
     let mut report = Report::default();
     let mut kept = vec![];
     let total = moves.len();
-    for (n, (name, to)) in moves.into_iter().rev().enumerate() {
+    for (n, (word, name, to)) in moves.into_iter().rev().enumerate() {
         progress(n, total);
         // a line without a file behind it is a move that failed, or something its owner has since moved or deleted
         if fs::symlink_metadata(to).is_err() {
             continue;
         }
-        match move_free(Path::new(to), desktop, name, &mut |_| Ok(()))? {
+        let home = if word == SHARED { shared } else { desktop };
+        match move_free(Path::new(to), home, name, &mut |_| Ok(()))? {
             Ok(_) => report.moved += 1,
             Err(why) => {
                 report.left.push(Stay { name: name.into(), why });
-                kept.push(format!("move\t{name}\t{to}"));
+                kept.push(format!("{word}\t{name}\t{to}"));
             }
         }
     }
@@ -461,6 +641,12 @@ pub fn undo(record: &Path, desktop: &Path, progress: &mut dyn FnMut(usize, usize
         fs::rename(&new, record)?;
     }
     Ok(report)
+}
+
+/// Is this the name of something in a folder, and not a way out of the folder? "notes..txt" is only a name.
+fn is_plain(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!((parts.next(), parts.next()), (Some(Component::Normal(n)), None) if n == name) && !name.contains(':')
 }
 
 /// Records that can still be undone, newest first.
@@ -605,11 +791,12 @@ mod tests {
             scan(&self.at("Desktop"), &Around::default()).unwrap()
         }
         fn tidy(&self, plan: &Plan, chosen: &dyn Fn(Kind) -> bool) -> Report {
-            run(plan, chosen, &self.at("Desktop"), &self.at("Workspace"), &self.at("records"), &mut |_, _| {}).unwrap()
+            let (desk, shared) = (self.at("Desktop"), self.at("Shared"));
+            run(plan, chosen, (&desk, &shared), &self.at("Workspace"), &self.at("records"), &mut |_, _| {}).unwrap()
         }
         fn undo(&self) -> Report {
             let r = open_records(&self.at("records"));
-            undo(&r[0], &self.at("Desktop"), &mut |_, _| {}).unwrap()
+            undo(&r[0], (&self.at("Desktop"), &self.at("Shared")), &mut |_, _| {}).unwrap()
         }
         /// Every file and folder below `s`, with file contents.
         fn tree(&self, s: &str) -> Vec<String> {
@@ -712,7 +899,12 @@ mod tests {
         let target = pc.file("Desktop/notes.txt");
         pc.file("Desktop/Docs/b.txt");
         pc.file("Desktop/free.txt");
-        let around = Around { running: vec![busy], targets: vec![target], keep: vec![pc.at("Desktop\\Docs")] };
+        let around = Around {
+            running: vec![busy],
+            targets: vec![target],
+            keep: vec![pc.at("Desktop\\Docs")],
+            ..Default::default()
+        };
         let p = scan(&pc.at("Desktop"), &around).unwrap();
         assert_eq!(p.items.len(), 1);
         assert_eq!(kind_of(&p, "free.txt"), Some(Kind::Docs));
@@ -741,6 +933,17 @@ mod tests {
         assert_eq!(kind_of(&p, "Page_files"), Some(Kind::Docs));
         pc.tidy(&p, &|_| true);
         assert!(pc.at("Workspace/02 Docs/Page_files/style.css").is_file());
+    }
+
+    #[test]
+    fn a_workspace_in_use_keeps_the_arrangement_of_its_owner() {
+        let pc = Pc::new();
+        let w = pc.at("Workspace");
+        assert_eq!(make_workspace(&w).unwrap().len(), 1 + FOLDERS.len());
+        fs::rename(w.join("04 Media"), w.join("Films")).unwrap();
+        fs::remove_dir(w.join("06 Installers")).unwrap();
+        assert!(make_workspace(&w).unwrap().is_empty());
+        assert!(!w.join("04 Media").exists() && !w.join("06 Installers").exists());
     }
 
     #[test]
@@ -780,7 +983,6 @@ mod tests {
 
     #[test]
     fn open_files_are_left_and_can_be_undone_later() {
-        use std::os::windows::fs::OpenOptionsExt;
         let pc = Pc::new();
         pc.file("Desktop/free.txt");
         let locked = pc.file("Desktop/locked.txt");
@@ -803,7 +1005,7 @@ mod tests {
         let pc = Pc::new();
         pc.file("Desktop/a.txt");
         pc.file("Desktop/App.lnk");
-        pc.tidy(&pc.scan(), &Kind::on_by_default);
+        pc.tidy(&pc.scan(), &|k| k != Kind::Shortcuts);
         assert_eq!(pc.tree("Desktop"), ["App.lnk=Desktop/App.lnk"]);
     }
 
@@ -834,13 +1036,51 @@ mod tests {
     }
 
     #[test]
+    fn only_plain_names_are_put_back() {
+        for name in ["a.txt", "report..final.pdf", "wait...what", ".config", "..hidden", "a b", "\u{1F30A}"] {
+            assert!(is_plain(name), "{name}");
+        }
+        for name in ["", ".", "..", "..\\a", "a\\b", "a/b", "a/", "a\\.", "\\a", "C:", "C:a", "C:\\a", "a:b"] {
+            assert!(!is_plain(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn odd_names_come_back_too() {
+        let pc = Pc::new();
+        for f in ["report..final.pdf", "wait...what.txt", "..rc", "50%.txt", "my..trip/a.jpg", "- x.txt", "a;b & c.txt"]
+        {
+            pc.file(&format!("Desktop/{f}"));
+        }
+        let before = pc.tree("Desktop");
+        assert_eq!(pc.tidy(&pc.scan(), &|_| true).moved, 7);
+        assert_eq!(pc.undo().moved, 7);
+        assert_eq!(pc.tree("Desktop"), before);
+    }
+
+    #[test]
+    fn names_windows_shortens_stay() {
+        let pc = Pc::new();
+        pc.file("Desktop/a.txt");
+        for n in ["a.txt.", "b "] {
+            fs::write(PathBuf::from(format!("\\\\?\\{}\\{n}", pc.at("Desktop").display())), n).unwrap();
+        }
+        let p = pc.scan();
+        assert_eq!((p.items.len(), p.stays.len()), (1, 2));
+        for n in ["a.txt.", "b "] {
+            fs::remove_file(PathBuf::from(format!("\\\\?\\{}\\{n}", pc.at("Desktop").display()))).unwrap();
+        }
+    }
+
+    #[test]
     fn long_paths_work() {
         let pc = Pc::new();
         let long = "x".repeat(200);
         pc.file(&format!("Desktop/{long}.txt"));
         let ws = pc.at(&"w".repeat(100));
         let plan = pc.scan();
-        let r = run(&plan, &|_| true, &pc.at("Desktop"), &ws, &pc.at("records"), &mut |_, _| {}).unwrap();
+        let r = run(&plan, &|_| true, (&pc.at("Desktop"), &pc.at("Shared")), &ws, &pc.at("records"), &mut |_, _| {})
+            .unwrap();
         assert_eq!(r.moved, 1, "{:?}", r.left);
     }
 
@@ -853,6 +1093,117 @@ mod tests {
         assert_eq!(choose_workspace(&desk, Path::new("")), pc.at("Deskslab Workspace"));
         make_workspace(&pc.at("Deskslab Workspace")).unwrap();
         assert_eq!(choose_workspace(&desk, Path::new("")), pc.at("Deskslab Workspace"));
+    }
+
+    #[test]
+    fn projects_are_known_by_what_is_in_them() {
+        let pc = Pc::new();
+        let folders: [(&str, &[&str], Inside); 32] = [
+            // names that say nothing, contents that do
+            ("Constitutional", &["constitution.pdf", "ask.py", "embed.py"], Inside::Project),
+            ("papers and code", &["a.pdf", "b.pdf", "c.pdf", "d.pdf", "e.pdf", "main.py"], Inside::Project),
+            ("odd env", &["my-env/pyvenv.cfg", "my-env/Scripts/python.exe", "notes.txt"], Inside::Project),
+            ("dot env", &[".venv/Scripts/python.exe", "a.pdf"], Inside::Project),
+            ("notebook", &["Untitled.ipynb", "data.csv"], Inside::Project),
+            ("site", &["index.html", "logo.png", "me.jpg"], Inside::Project),
+            ("java", &["src/com/me/Main.java"], Inside::Project),
+            ("two halves", &["frontend/package.json", "backend/app/server.go", "report.pdf"], Inside::Project),
+            ("homework", &["sort.c", "sort.exe", "a.exe", "output_c.exe"], Inside::Project),
+            ("build folder", &["src/sort.c", "output/sort.exe"], Inside::Project),
+            ("vs", &["Thing.sln", "Thing/bin/Debug/Thing.dll", "Thing/Program.cs"], Inside::Project),
+            (
+                "much data",
+                &["sheet.xlsx", "ingest/pyproject.toml", "ingest/a.py", "ingest/raw/1.txt", "ingest/raw/2.txt"]
+                    .iter()
+                    .chain(&["ingest/raw/3.txt", "ingest/raw/4.txt", "ingest/raw/5.txt", "ingest/raw/6.txt"])
+                    .chain(&["ingest/raw/7.txt", "ingest/raw/8.txt", "ingest/raw/9.txt"])
+                    .copied()
+                    .collect::<Vec<_>>(),
+                Inside::Project,
+            ),
+            ("dataset", &["train.py", "data/1.jpg", "data/2.jpg", "data/3.jpg", "data/4.jpg"], Inside::Project),
+            // not projects
+            ("my python project", &["plan.docx"], Inside::Plain),
+            ("college", &["a.pdf", "b.pdf", "c.pdf", "d.pdf", "e.pdf", "lab/x.py"], Inside::Plain),
+            ("one script", &["a.jpg", "b.jpg", "c.jpg", "d.jpg", "resize.py"], Inside::Plain),
+            ("saved", &["Page.html", "Page_files/a.js", "Page_files/b.css"], Inside::Plain),
+            ("exports", &["a.json", "b.xml"], Inside::Plain),
+            ("empty-ish", &["x.qqq"], Inside::Plain),
+            // programs stay, also when there are scripts inside
+            ("Game", &["game.exe", "scripts/ai.lua", "scripts/ui.lua"], Inside::Program),
+            ("Game 2", &["bin/game.exe", "mods/a.py"], Inside::Program),
+            ("App", &["App.exe", "resources/app/package.json", "resources/app/main.js"], Inside::Program),
+            ("App 2", &["App.exe", "package.json"], Inside::Program),
+            ("Game 3", &["Game/Binaries/Win64/Game.exe", "Game/Content/a.pak"], Inside::Program),
+            ("jdk", &["jdk-21/bin/java.exe", "jdk-21/include/jni.h", "jdk-21/lib/src.zip"], Inside::Program),
+            ("gcc", &["gcc/mingw64/bin/gcc.exe", "gcc/mingw64/include/stdio.h"], Inside::Program),
+            ("tools", &["nodejs/node.exe", "nodejs/node_modules/npm/index.js"], Inside::Program),
+            // but not what a project further down has built
+            ("shop", &["backend/go.mod", "backend/main.go", "backend/server.exe", "web/index.html"], Inside::Project),
+            ("term", &["sem 3/lab 1/a.c", "sem 3/lab 1/output.exe", "sem 3/lab 2/b.c"], Inside::Project),
+            ("tool", &["main.py", "dist/Tool/Tool.exe", "dist/Tool/lib/python311.dll"], Inside::Project),
+            ("solution", &["work/Thing/Thing.csproj", "work/Thing/bin/Debug/Other.exe"], Inside::Project),
+            (
+                "papers",
+                &["1.pdf", "2.pdf", "3.pdf", "4.pdf", "5.pdf", "6.pdf", "7.pdf", "8.pdf", "9.pdf", "10.pdf"]
+                    .iter()
+                    .chain(&["old/lab/putty.exe"])
+                    .copied()
+                    .collect::<Vec<_>>(),
+                Inside::Plain,
+            ),
+        ];
+        for (name, files, expected) in folders {
+            for f in files {
+                pc.file(&format!("Desktop/{name}/{f}"));
+            }
+            assert_eq!(look_inside(&pc.at("Desktop").join(name)).unwrap(), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_moved_project_comes_back_whole() {
+        let pc = Pc::new();
+        for f in [".git/HEAD", "venv/Scripts/python.exe", "src/deep/er/still/main.py", "law.pdf"] {
+            pc.file(&format!("Desktop/Constitutional/{f}"));
+        }
+        let before = pc.tree("Desktop");
+        pc.tidy(&pc.scan(), &|_| true);
+        assert!(pc.at("Workspace/01 Projects/Constitutional/.git/HEAD").is_file());
+        pc.undo();
+        assert_eq!(pc.tree("Desktop"), before);
+    }
+
+    #[test]
+    fn shared_shortcuts_move_and_go_back_to_the_shared_desktop() {
+        let pc = Pc::new();
+        pc.file("Desktop/App.lnk");
+        pc.file("Shared/App.lnk");
+        pc.file("Shared/VLC.lnk");
+        pc.file("Shared/readme.txt"); // not a shortcut: not ours to touch
+        let (before, before_shared) = (pc.tree("Desktop"), pc.tree("Shared"));
+        let around = |alone| Around { shared: pc.at("Shared"), alone, ..Default::default() };
+        let p = scan(&pc.at("Desktop"), &around(false)).unwrap();
+        assert_eq!((p.items.len(), p.stays.len()), (1, 2));
+        assert!(why(&p, "VLC.lnk").contains("other users"));
+        let p = scan(&pc.at("Desktop"), &around(true)).unwrap();
+        assert_eq!((p.items.len(), p.stays.len()), (3, 0));
+        assert_eq!(pc.tidy(&p, &|_| true).moved, 3);
+        assert_eq!(pc.tree("Shared"), ["readme.txt=Shared/readme.txt"]);
+        assert!(pc.at("Workspace/Shortcuts/App (2).lnk").is_file());
+        pc.undo();
+        assert_eq!((pc.tree("Desktop"), pc.tree("Shared")), (before, before_shared));
+    }
+
+    #[test]
+    fn shared_shortcuts_windows_protects_are_explained() {
+        let pc = Pc::new();
+        let f = pc.file("Shared/VLC.lnk");
+        // a file somebody holds without sharing it can't be opened for moving, like one without the right to
+        let _hold = File::options().read(true).share_mode(1).open(f).unwrap();
+        let around = Around { shared: pc.at("Shared"), alone: true, ..Default::default() };
+        let p = scan(&pc.at("Desktop"), &around).unwrap();
+        assert!(p.items.is_empty() && why(&p, "VLC.lnk").contains("administrator"));
     }
 
     #[test]

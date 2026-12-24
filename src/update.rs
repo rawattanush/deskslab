@@ -1,0 +1,282 @@
+//! The update notice: once a day, ask GitHub for the number of this project's latest version.
+//!
+//! This is the only part of Deskslab that goes online. It downloads and installs nothing: all that can come out of it
+//! is three small numbers, and a click on the notice opens the address below, which is fixed when the program is
+//! built. These rules keep it harmless even if somebody gets between this PC and GitHub:
+//!
+//! * One question to one address. Neither is read from a file, the registry, the command line or an answer.
+//! * HTTPS with Windows' own certificate check, TLS 1.2 or later. Redirects are read, never followed.
+//! * Nothing about the person or the PC is sent: no cookies, no sign-in, no version, no id.
+//! * The answer has to be the address of a release of this very project, letter for letter, with a plain version number.
+//!   Everything else is dropped.
+//! * It runs in a process of its own (`--check`) that ends within half a minute, never with administrator rights, and
+//!   only while the switch is on.
+
+use crate::paths::paths;
+use crate::settings::Settings;
+use crate::{log, setup};
+use std::ffi::c_void;
+use std::fmt;
+use std::io::Read;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use windows::core::*;
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, WIN32_ERROR};
+use windows::Win32::Networking::WinHttp::*;
+use windows::Win32::System::Threading::CreateMutexW;
+
+/// The page a click on the notice opens. Always this one, whatever GitHub answered.
+pub const PAGE: &str = "https://github.com/rawattanush/deskslab/releases/latest";
+const HOST: PCWSTR = w!("github.com");
+const PATH: PCWSTR = w!("/rawattanush/deskslab/releases/latest");
+/// GitHub answers with a redirect to the latest release. It has to begin like this and end with the version.
+const RELEASE: &str = "https://github.com/rawattanush/deskslab/releases/tag/v";
+
+const HOUR: u64 = 3600;
+
+// ------------------------------------------------------------------ versions
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct Version(u16, u16, u16);
+
+impl Version {
+    /// Three numbers of one to four digits with dots between them, and nothing else.
+    fn parse(s: &str) -> Option<Self> {
+        let number = |p: &str| {
+            let plain = (1..=4).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit());
+            (plain && (p == "0" || !p.starts_with('0'))).then(|| p.parse().ok()).flatten()
+        };
+        let mut parts = s.split('.');
+        let v = Self(number(parts.next()?)?, number(parts.next()?)?, number(parts.next()?)?);
+        parts.next().is_none().then_some(v)
+    }
+
+    /// For the tests of the side bar.
+    #[cfg(test)]
+    pub fn long() -> Self {
+        Self(1234, 5678, 9999)
+    }
+
+    fn this() -> Option<Self> {
+        Self::parse(env!("CARGO_PKG_VERSION"))
+    }
+}
+
+impl fmt::Display for Version {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}.{}.{}", self.0, self.1, self.2)
+    }
+}
+
+/// The version in GitHub's answer, if it is a release of this project.
+fn read_answer(location: &[u16]) -> Option<Version> {
+    Version::parse(String::from_utf16(location).ok()?.strip_prefix(RELEASE)?)
+}
+
+// ------------------------------------------------------------------ what is remembered between questions
+
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct Memory {
+    /// When GitHub was last asked, and when it last answered. Seconds since 1970.
+    asked: u64,
+    answered: u64,
+    latest: Option<Version>,
+}
+
+/// The date of this file tells the side bar that there is news.
+pub fn file() -> PathBuf {
+    paths().data.join("update.ini")
+}
+
+fn seconds() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+impl Memory {
+    fn load() -> Self {
+        let mut text = String::new();
+        let read = std::fs::File::open(file()).and_then(|f| f.take(1024).read_to_string(&mut text));
+        read.map(|_| Self::parse(&text)).unwrap_or_default()
+    }
+
+    fn parse(text: &str) -> Self {
+        let mut m = Self::default();
+        for (k, v) in text.lines().filter_map(|l| l.split_once('=')) {
+            match k {
+                "asked" => m.asked = v.parse().unwrap_or(0),
+                "answered" => m.answered = v.parse().unwrap_or(0),
+                "latest" => m.latest = Version::parse(v),
+                _ => {}
+            }
+        }
+        m
+    }
+
+    fn text(&self) -> String {
+        let latest = self.latest.map(|v| format!("latest={v}\r\n")).unwrap_or_default();
+        format!("asked={}\r\nanswered={}\r\n{latest}", self.asked, self.answered)
+    }
+
+    /// Does not make the folder: when it is gone, Deskslab has just been removed.
+    fn save(&self) -> std::io::Result<()> {
+        let new = file().with_extension(format!("new{}", std::process::id()));
+        std::fs::write(&new, self.text())?;
+        std::fs::rename(&new, file()).inspect_err(|_| {
+            let _ = std::fs::remove_file(&new);
+        })
+    }
+
+    /// A day after an answer, or an hour after a question that got none. A time in the future means that the clock was
+    /// wrong, now or then.
+    fn due(&self, now: u64) -> bool {
+        let ago = |t: u64| now.checked_sub(t).unwrap_or(u64::MAX);
+        ago(self.asked) >= HOUR && ago(self.answered) >= 24 * HOUR
+    }
+
+    /// Questions have gone without an answer for a week, or from the start: a proxy, or somebody who would rather have
+    /// people keep an old version.
+    fn unanswered(&self) -> bool {
+        self.asked > self.answered.saturating_add(7 * 24 * HOUR)
+    }
+
+    fn news(&self, this: Option<Version>) -> Option<Version> {
+        self.latest.filter(|v| this.is_some_and(|t| *v > t))
+    }
+}
+
+/// The newer version there is, as far as is known. Reads one small file; never goes online.
+pub fn news() -> Option<Version> {
+    Settings::load().wants_updates().then(Memory::load)?.news(Version::this())
+}
+
+/// For the window to say, because a notice that never comes looks the same as no news.
+pub fn unanswered() -> bool {
+    Settings::load().wants_updates() && Memory::load().unanswered()
+}
+
+// ------------------------------------------------------------------ asking
+
+/// Start the process that asks, if the switch is on and it is time.
+pub fn ask_if_due() {
+    if wanted() && Memory::load().due(seconds()) {
+        if let Err(e) = setup::spawn(&paths().installed_exe(), "--check") {
+            log::note(&format!("could not look for a new version: {e}"));
+        }
+    }
+}
+
+fn wanted() -> bool {
+    paths().is_installed() && Settings::load().wants_updates()
+}
+
+/// `--check`
+pub fn main() -> std::result::Result<(), String> {
+    let one = unsafe { CreateMutexW(None, true, w!("Local\\Deskslab.Update")) };
+    let another = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    let mut m = Memory::load();
+    if one.is_err() || another || !wanted() || setup::elevated() || !m.due(seconds()) {
+        return Ok(());
+    }
+    // written down first: whatever happens next, the following question is an hour away
+    m.asked = seconds();
+    m.save().map_err(|e| format!("did not look for a new version, because that could not be noted: {e}"))?;
+    let question = || ask(HOST, INTERNET_DEFAULT_HTTPS_PORT, PATH, WINHTTP_FLAG_SECURE);
+    let answer = match within(Duration::from_secs(30), question).unwrap_or_else(|| Err(silence())) {
+        Ok(a) => a,
+        Err(e) if offline(&e) => return Ok(()),
+        // 12175, for example: the certificate is not GitHub's
+        Err(e) => {
+            return Err(format!("GitHub could not be asked for the latest version (error {})", e.code().0 & 0xFFFF))
+        }
+    };
+    let latest = read_answer(&answer).ok_or("an answer about the latest version was not from this project; ignored")?;
+    // the switch may have been turned off, or Deskslab removed, in the meantime
+    if wanted() {
+        (m.answered, m.latest) = (seconds(), Some(latest));
+        m.save().map_err(|e| format!("the latest version could not be noted: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Give up on something that takes too long: a server that sends one letter at a time never runs into the time limits
+/// of Windows. What is left of it ends with this process.
+fn within<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (to, from) = std::sync::mpsc::channel();
+    std::thread::spawn(move || to.send(f()));
+    from.recv_timeout(limit).ok()
+}
+
+fn silence() -> Error {
+    WIN32_ERROR(ERROR_WINHTTP_TIMEOUT).to_hresult().into()
+}
+
+/// No connection at the moment: nothing to write in the log.
+fn offline(e: &Error) -> bool {
+    let codes = [ERROR_WINHTTP_NAME_NOT_RESOLVED, ERROR_WINHTTP_CANNOT_CONNECT, ERROR_WINHTTP_TIMEOUT];
+    codes.iter().any(|c| WIN32_ERROR(*c).to_hresult() == e.code())
+}
+
+struct Handle(*mut c_void);
+
+impl Handle {
+    fn new(h: *mut c_void) -> Result<Self> {
+        if h.is_null() {
+            return Err(Error::from_win32());
+        }
+        Ok(Self(h))
+    }
+
+    fn set(&self, option: u32, value: u32) -> Result<()> {
+        unsafe { WinHttpSetOption(Some(self.0), option, Some(&value.to_ne_bytes())) }
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        let _ = unsafe { WinHttpCloseHandle(self.0) };
+    }
+}
+
+/// Ask for the headers of one page and return where it redirects to, without going there. `main` calls this with the
+/// fixed address above; the tests call it with servers that misbehave.
+fn ask(host: PCWSTR, port: u16, path: PCWSTR, flags: WINHTTP_OPEN_REQUEST_FLAGS) -> Result<Vec<u16>> {
+    let odd = |what: &str| Error::new(windows::Win32::Foundation::E_UNEXPECTED, what);
+    unsafe {
+        // no proxy: the connection goes to the host above or nowhere
+        let none = PCWSTR::null();
+        let session = Handle::new(WinHttpOpen(w!("Deskslab"), WINHTTP_ACCESS_TYPE_NO_PROXY, none, none, 0))?;
+        WinHttpSetTimeouts(session.0, 5000, 5000, 5000, 8000)?;
+        let tls12 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        // Windows versions without TLS 1.3 refuse the pair
+        session
+            .set(WINHTTP_OPTION_SECURE_PROTOCOLS, tls12 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3)
+            .or_else(|_| session.set(WINHTTP_OPTION_SECURE_PROTOCOLS, tls12))?;
+        let connection = Handle::new(WinHttpConnect(session.0, host, port, 0))?;
+        let request = WinHttpOpenRequest(connection.0, w!("HEAD"), path, none, none, std::ptr::null(), flags);
+        let request = Handle::new(request)?;
+        request.set(WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER)?;
+        let off = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION;
+        request.set(WINHTTP_OPTION_DISABLE_FEATURE, off | WINHTTP_DISABLE_KEEP_ALIVE)?;
+        // never hand Windows' own sign-in to a server that asks for it
+        request.set(WINHTTP_OPTION_AUTOLOGON_POLICY, WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH)?;
+        WinHttpSendRequest(request.0, None, None, 0, 0, 0)?;
+        WinHttpReceiveResponse(request.0, std::ptr::null_mut())?;
+
+        let (mut status, mut size) = (0u32, 4u32);
+        let number = WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER;
+        let to = Some(&mut status as *mut u32 as *mut c_void);
+        WinHttpQueryHeaders(request.0, number, none, to, &mut size, std::ptr::null_mut())?;
+        if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+            return Err(odd("the answer was not a redirect"));
+        }
+        // far more than the right answer needs; a longer one is an error
+        let mut text = [0u16; 256];
+        let mut size = size_of_val(&text) as u32;
+        let to = Some(text.as_mut_ptr() as *mut c_void);
+        WinHttpQueryHeaders(request.0, WINHTTP_QUERY_LOCATION, none, to, &mut size, std::ptr::null_mut())?;
+        Ok(text.get(..size as usize / 2).ok_or_else(|| odd("the answer was too long"))?.to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests;

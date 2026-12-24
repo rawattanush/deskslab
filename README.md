@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/icon.png" width="96" alt=""></p>
 <h1 align="center">Deskslab</h1>
-<p align="center">A side bar, live wallpapers and a tidy desktop for Windows. One file, no installer, nothing online.</p>
+<p align="center">A side bar, live wallpapers and a tidy desktop for Windows. One file, no installer, no account.</p>
 <p align="center">
   <a href="https://github.com/rawattanush/deskslab/releases/latest/download/Deskslab.exe"><b>Download for Windows</b></a>
   &nbsp;·&nbsp; <a href="docs/MANUAL.md">Manual</a>

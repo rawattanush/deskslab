@@ -11,7 +11,7 @@ use crate::setup::{self, Choices, Outcome, State, Step};
 use crate::style::*;
 use crate::tidy::{self, Kind, Plan};
 use crate::wall::picture;
-use crate::{log, shell};
+use crate::{log, shell, update};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::size_of;
@@ -57,6 +57,8 @@ enum Id {
     Bar,
     Wall,
     Auto,
+    Updates,
+    GetUpdate,
     Pin,
     Tidy,
     Of(Kind),
@@ -145,6 +147,8 @@ struct Win {
     guide_from: Page,
     tab: usize,
     set: Settings,
+    newer: Option<update::Version>,
+    unanswered: bool,
     installed: bool,
     can_put_back: bool,
     plan: Option<Plan>,
@@ -185,7 +189,11 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 
 impl Win {
     fn new(g: &Gfx, hwnd: HWND, s: f32, page: Page) -> Result<Self> {
-        let set = Settings::load();
+        let mut set = Settings::load();
+        if page == Page::Setup {
+            // shown switched on to those who have not chosen yet; it counts once they press the button
+            set.updates.get_or_insert(true);
+        }
         let scenes = scenes();
         let scene = scene_index(&scenes, &set.scene);
         set_colours(scenes[scene].pal);
@@ -200,11 +208,13 @@ impl Win {
             guide_from: Page::Home,
             tab: 0,
             set,
+            newer: update::news(),
+            unanswered: update::unanswered(),
             installed,
             can_put_back: !tidy::open_records(&setup::records()).is_empty(),
             plan: None,
             tidy: !installed,
-            kinds: Kind::ALL.into_iter().filter(|k| k.on_by_default()).collect(),
+            kinds: Kind::ALL.to_vec(),
             scenes,
             scene,
             old_scene: scene,
@@ -403,6 +413,7 @@ impl Win {
         self.installed = paths().is_installed();
         self.can_put_back = !tidy::open_records(&setup::records()).is_empty();
         self.set = if self.installed { Settings::load() } else { self.set.clone() };
+        (self.newer, self.unanswered) = (update::news(), update::unanswered());
         if self.closing {
             unsafe { PostQuitMessage(0) };
         }
@@ -470,6 +481,17 @@ impl Win {
                     }
                 }
             }
+            Id::Updates => {
+                let on = !self.set.wants_updates();
+                self.set.updates = Some(on);
+                if live {
+                    Settings::update(|s| s.updates = Some(on));
+                    self.newer = update::news();
+                    setup::changed(setup::BAR_CLASS);
+                    std::thread::spawn(update::ask_if_due);
+                }
+            }
+            Id::GetUpdate => shell::browse(update::PAGE),
             Id::Pin => {
                 self.set.pinned = !self.set.pinned;
                 let on = self.set.pinned;
@@ -505,7 +527,7 @@ impl Win {
             Id::TidyNow => self.tidy_now(),
             Id::PutBack => self.put_back(),
             Id::OpenWorkspace => shell::open(&self.set.workspace),
-            Id::Help => shell::open(&PathBuf::from(MANUAL)),
+            Id::Help => shell::browse(MANUAL),
             Id::ToRemove => self.go(Page::Remove),
             Id::Remove => self.remove(),
             Id::Close => unsafe { PostQuitMessage(0) },
@@ -600,17 +622,31 @@ impl Win {
     }
 
     fn switch(&mut self, g: &Gfx, y: f32, id: Id, on: bool, title: &str, about: &str) {
+        self.switch_in(g, LEFT, RIGHT, y, id, on, title, about);
+    }
+
+    /// Two short ones side by side.
+    fn start_and_updates(&mut self, g: &Gfx, y: f32) {
+        let (auto, updates) = (self.set.autostart, self.set.wants_updates());
+        let half = (LEFT + RIGHT) / 2.0;
+        self.switch_in(g, LEFT, half - 8.0, y, Id::Auto, auto, "START WITH WINDOWS", "Ready when you sign in");
+        let about = if updates && self.unanswered { "No answer from GitHub lately" } else { "Asks GitHub once a day" };
+        self.switch_in(g, half + 12.0, RIGHT, y, Id::Updates, updates, "UPDATE NOTICE", about);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn switch_in(&mut self, g: &Gfx, x0: f32, x1: f32, y: f32, id: Id, on: bool, title: &str, about: &str) {
         let s = self.s;
-        let hit = self.r(LEFT - 10.0, y + 1.0, RIGHT, y + 46.0); // rows are 46 apart at the closest
+        let hit = self.r(x0 - 10.0, y + 1.0, x1, y + 46.0); // rows are 46 apart at the closest
         let hot = self.spot(hit, id);
         let k = self.glide(id, on);
         if hot {
             self.surf.fill_poly(&slab(hit, 7.0 * s), ink2(1.0));
         }
-        let (a, b) = (self.r(LEFT, y + 4.0, RIGHT - 70.0, y + 27.0), self.r(LEFT, y + 25.0, RIGHT - 70.0, y + 44.0));
+        let (a, b) = (self.r(x0, y + 4.0, x1 - 64.0, y + 27.0), self.r(x0, y + 25.0, x1 - 64.0, y + 44.0));
         self.surf.text(g, title, &self.font.row, a, paper(0.95), 0.5 * s);
         self.surf.text(g, about, &self.font.small, b, paper(0.58), 0.0);
-        let track = self.r(RIGHT - 58.0, y + 14.0, RIGHT - 12.0, y + 34.0);
+        let track = self.r(x1 - 58.0, y + 14.0, x1 - 12.0, y + 34.0);
         self.surf.fill_poly(&slab(track, 6.0 * s), if hot { ink(1.0) } else { ink2(1.0) });
         self.surf.fill_poly(&slab(track, 6.0 * s), accent(k));
         self.surf.stroke_poly(&slab(track, 6.0 * s), paper(0.35 * (1.0 - k)), s);
@@ -648,7 +684,7 @@ impl Win {
         let s = self.s;
         let w = g.width(label, &self.font.tag, 1.6 * s) / s;
         let r = self.r(x, y, x + w, y + 20.0);
-        let hot = self.spot(r, id);
+        let hot = self.spot(r, id) || id == Id::GetUpdate; // news always stands out
         let wide = rect(r.left, r.top, r.right + 8.0 * s, r.bottom); // rounding must not cut the last letter
         self.surf.text(g, label, &self.font.tag, wide, if hot { accent(1.0) } else { paper(0.72) }, 1.6 * s);
         let y = r.bottom - 1.0 * s;
@@ -801,12 +837,12 @@ impl Win {
         let wall = self.set.wallpaper;
         self.switch(g, 152.0, Id::Wall, wall, "LIVE WALLPAPER", "Moves only while you can see the desktop");
         self.tiles(204.0, wall);
-        self.switch(g, 294.0, Id::Auto, self.set.autostart, "START WITH WINDOWS", "Ready as soon as you sign in");
+        self.start_and_updates(g, 294.0);
         let (total, n) = (self.plan.as_ref().map(|p| p.items.len()), self.chosen());
         let (on, about) = match total {
             None => (false, "Looking at your desktop...".to_string()),
             Some(0) => (false, "Your desktop is already tidy".to_string()),
-            Some(_) if !self.tidy => (false, "Files stay where they are".to_string()),
+            Some(n) if !self.tidy => (false, format!("{} where they are", plural(n, "item stays", "items stay"))),
             Some(_) => (true, format!("{} into {}", plural(n, "item moves", "items move"), short(&self.workspace()))),
         };
         self.switch(g, 342.0, Id::Tidy, self.tidy && total != Some(0), "TIDY MY DESKTOP", &about);
@@ -970,11 +1006,20 @@ impl Win {
             paper(0.6),
             0.0,
         );
+        if !std::env::current_exe().is_ok_and(|e| crate::paths::same(&e, &paths().installed_exe())) {
+            let b = self.r(LEFT, 553.0, 720.0, 573.0);
+            self.surf.text(g, "You can delete the downloaded file now.", &self.font.small, b, paper(0.6), 0.0);
+        }
         self.button(g, 748.0, 922.0, 522.0, Id::Close, "CLOSE", true, true);
     }
 
     fn home_page(&mut self, g: &Gfx) {
         self.heading(g, concat!("VERSION ", env!("CARGO_PKG_VERSION")), "YOUR DESKTOP");
+        if let Some(v) = self.newer {
+            let label = format!("UPDATE AVAILABLE: {v}");
+            let w = g.width(&label, &self.font.tag, 1.6 * self.s) / self.s;
+            self.link(g, RIGHT - 12.0 - w, 24.0, Id::GetUpdate, &label);
+        }
         self.switch(g, 100.0, Id::Bar, self.set.bar, "SIDE BAR", "Folders and search at the left edge of the screen");
         self.switch(
             g,
@@ -984,7 +1029,7 @@ impl Win {
             "KEEP IT VISIBLE",
             "Otherwise it slides away when you leave it",
         );
-        self.switch(g, 192.0, Id::Auto, self.set.autostart, "START WITH WINDOWS", "Ready as soon as you sign in");
+        self.start_and_updates(g, 192.0);
         let wall = self.set.wallpaper;
         self.switch(g, 238.0, Id::Wall, wall, "LIVE WALLPAPER", "Moves only while you can see the desktop");
         self.tiles(290.0, wall);
@@ -1434,6 +1479,9 @@ pub fn main(arg: Option<&str>) -> Result<()> {
         win.before = Page::Home;
         if !matches!(page, Page::Remove) {
             win.scan();
+        }
+        if page == Page::Home {
+            std::thread::spawn(update::ask_if_due); // the side bar may be switched off
         }
         win.render(&g);
         APP.with(|a| *a.borrow_mut() = Some(App { g, win }));

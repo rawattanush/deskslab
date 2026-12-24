@@ -39,13 +39,16 @@ request.
 | `src/bar.rs` | the side bar |
 | `src/tidy.rs` | sorting the desktop, and undoing it |
 | `src/setup.rs` | installing, starting and removing |
+| `src/update.rs` | the update notice, the only part that goes online |
 | `src/wall/` | the live wallpaper; its scenes are in `scenes.rs`, `shaders/` and `assets/scenes/` |
 | `src/style.rs`, `src/gfx.rs` | the look, and drawing with Direct2D |
 
 ## House rules
 
 - **Files come first.** Deskslab never deletes, overwrites or copies someone's files. A change to `tidy.rs` needs a test.
-- **No network, no administrator rights, no new dependencies** without a very good reason.
+- **No administrator rights, no new dependencies** without a very good reason.
+- **No network** except for the update notice in `src/update.rs`. Its address stays a constant, nothing it receives is
+  opened, run or shown apart from a version number, and it never downloads anything.
 - **Light on the PC.** Nothing may run while the desktop is out of sight.
 - A wallpaper must be your own work or carry a licence that allows sharing it. Say in the pull request who made it.
 

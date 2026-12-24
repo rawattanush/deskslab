@@ -16,7 +16,7 @@ body:
     attributes:
       label: Deskslab version
       description: At the top of its window
-      placeholder: 1.0.0
+      placeholder: 1.1.0
     validations: { required: true }
   - type: input
     id: windows

@@ -130,6 +130,31 @@ fn still_file(key: &str) -> PathBuf {
     paths().data.join("stills").join(format!("{key}-{w}x{h}-v{}.png", env!("CARGO_PKG_VERSION")))
 }
 
+/// Was this file drawn by another version of Deskslab? Only names that Deskslab gives count: `aurora-1920x1200-v1.0.0.png`
+/// and `horizon-1920x1200-v1.bin`.
+fn outdated(name: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let Some((left, version)) = name.rsplit_once("-v") else { return false };
+    let Some((key, size)) = left.rsplit_once('-') else { return false };
+    // also scenes that this version no longer has
+    if !crate::settings::is_key(key) || !size.split_once('x').is_some_and(|(w, h)| digits(w) && digits(h)) {
+        return false;
+    }
+    match (version.strip_suffix(".png"), version.strip_suffix(".bin")) {
+        (Some(v), _) => v != env!("CARGO_PKG_VERSION") && v.split('.').all(digits),
+        (_, Some(v)) => v != horizon::CACHE_VER.to_string() && digits(v),
+        _ => false,
+    }
+}
+
+/// After an update: delete what earlier versions drew and this one does not use. Returns how many files that were.
+pub fn clear_outdated() -> usize {
+    let real = |d: &PathBuf| std::fs::symlink_metadata(d).is_ok_and(|m| m.is_dir()); // not a link to somewhere else
+    let dirs = ["stills", "cache"].map(|d| paths().data.join(d));
+    let files = dirs.iter().filter(|d| real(d)).filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten();
+    files.filter(|e| outdated(&e.file_name().to_string_lossy()) && std::fs::remove_file(e.path()).is_ok()).count()
+}
+
 /// Draw the still picture of a scene for this screen, if it is not there yet.
 pub fn prepare(key: &str) -> Result<()> {
     let key = if known(key) { key } else { scenes::HORIZON };
@@ -822,6 +847,25 @@ pub fn main(args: &[String]) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_drawings_of_other_versions_are_outdated() {
+        for name in ["aurora-1920x1200-v0.9.0.png", "retired-800x600-v0.0.1.png", "horizon-1920x1200-v0.bin"] {
+            assert!(outdated(name), "{name}");
+        }
+        let now = format!("aurora-1920x1200-v{}.png", env!("CARGO_PKG_VERSION"));
+        let cache = format!("horizon-1920x1200-v{}.bin", horizon::CACHE_VER);
+        for name in
+            [&now, &cache, "", "holiday-v0.9.0.png", "aurora.png", "aurora-v0.9.0.png", "My photo-1x1-v0.9.0.png"]
+        {
+            assert!(!outdated(name), "{name}");
+        }
+        for name in
+            ["aurora-1920x1200-v0.9.0.jpg", "aurora-x-v0.9.0.png", "aurora-1x1-vfinal.png", "aurora-1x1-v0.9.0.png.txt"]
+        {
+            assert!(!outdated(name), "{name}");
+        }
+    }
+
     /// Every scene compiles, shows something, moves, and gives the same picture for the same moment. Drawn by the
     /// processor, so this also runs where there is no graphics chip.
     #[test]
@@ -839,22 +883,6 @@ mod tests {
                 assert!(most - least > 60, "{} is almost one colour", s.key);
                 assert!(v[0].iter().zip(&v[1]).any(|(a, b)| a.abs_diff(*b) > 12), "{} does not move", s.key);
                 assert!(v[0] == v[2], "{} differs from itself", s.key);
-            }
-        });
-    }
-
-    /// `cargo test --release -- --ignored --nocapture frame_times`: what each scene costs on this PC.
-    #[test]
-    #[ignore = "a measurement, not a check"]
-    fn frame_times() {
-        shell::com(|| {
-            let d = Device::hardware().unwrap();
-            let (sw, sh) = shell::screen();
-            for s in scenes::BUILT_IN.iter().filter(|s| s.key != scenes::HORIZON) {
-                let (w, h) = drawn_size(sw, sh, 1.0);
-                let look = scenes::look(s.key, w as usize, h as usize).unwrap().unwrap();
-                let ms = time(&Gpu::look(&d, &look, (w, h), false).unwrap(), 24).unwrap();
-                println!("{:<12}{ms:6.2} ms of 41.7", s.key);
             }
         });
     }

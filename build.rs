@@ -5,6 +5,32 @@
 
 use std::path::PathBuf;
 
+/// Loaded when they are first used, which is after `main` has limited Windows to System32. Otherwise the libraries that
+/// *these* need are looked for next to the exe first, and a fake one in the Downloads folder would get to run.
+/// Everything the program uses belongs here; `tests/end-to-end.ps1` finds what is missing.
+const LATE: [&str; 20] = [
+    "advapi32",
+    "api-ms-win-core-winrt-error-l1-1-0",
+    "api-ms-win-shcore-scaling-l1-1-1",
+    "d2d1",
+    "d3d11",
+    "d3dcompiler_47",
+    "dcomp",
+    "dwmapi",
+    "dwrite",
+    "dxgi",
+    "gdi32",
+    "ole32",
+    "oleaut32",
+    "propsys",
+    "psapi",
+    "shell32",
+    "user32",
+    "winhttp",
+    "wtsapi32",
+    "combase",
+];
+
 const RT_ICON: u16 = 3;
 const RT_GROUP_ICON: u16 = 14;
 const RT_VERSION: u16 = 16;
@@ -30,6 +56,9 @@ fn main() {
     std::fs::write(&out, res).expect("write deskslab.res");
     println!("cargo:rustc-link-arg-bins={}", out.display());
     println!("cargo:rustc-link-arg-bins=/MANIFEST:NO");
+    LATE.iter().for_each(|dll| println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}.dll"));
+    println!("cargo:rustc-link-arg-bins=delayimp.lib");
+    println!("cargo:rustc-link-arg-bins=/IGNORE:4199"); // a library in the list that is not used
 }
 
 fn u16s(out: &mut Vec<u8>, v: &[u16]) {

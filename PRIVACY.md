@@ -1,29 +1,41 @@
 # Privacy policy
 
-Applies to Deskslab 1.0.0 and later. Last changed: 24 December 2026.
+Applies to Deskslab 1.1.0 and later (1.0.0 has no update notice and never goes online). Last changed: 24 December 2026.
 
-**Deskslab collects nothing and sends nothing.** It has no account, no analytics, no advertising, no crash reports and no
-automatic updates, and it never opens a network connection.
+**Deskslab collects nothing about you.** It has no account, no analytics, no advertising and no crash reports. It goes
+online for one thing only, the update notice, and you can switch that off.
+
+## The update notice
+
+While **Update notice** is on, Deskslab asks github.com once a day for the number of its latest version, and tries again
+an hour later if there was no answer. That is all it does: nothing is downloaded or installed, and nothing about you, your
+PC, your files or the version you use is sent. As with every website, GitHub sees the internet address the question comes
+from, under [GitHub's privacy statement][gh]. Whoever runs your network can see that github.com was contacted.
+
+You choose during setup, and can change it at any time in Deskslab's window. While it is off, Deskslab opens no network
+connection at all. If you had version 1.0.0, it stays off until you have seen the switch.
 
 ## What it reads on your PC
 
 - The names, types and folders of things on your desktop and in your Workspace, to sort, list and search them. It does not
   read what is inside your documents.
-- The first two levels of folders on the desktop, to tell a code project or a program from an ordinary folder.
-- Shortcuts, and which programs are running, so that nothing in use is moved.
+- The names of files in the first four levels of folders on the desktop, to tell a code project or a program from an
+  ordinary folder.
+- Shortcuts, and which programs are running, so that nothing in use is moved; and whether the PC has other
+  users, who may need the shortcuts you share.
 - Pictures you add as wallpapers, and your present desktop picture, so it can be put back.
 
 ## What it keeps on your PC
 
-In `%LOCALAPPDATA%\Deskslab`: your settings, a record of moved files (needed to undo), copies of the pictures you add, a
-copy of your old desktop picture, drawn wallpapers, and a small log that can contain file names. The log is deleted and
-started again when it passes 128 KB.
+In `%LOCALAPPDATA%\Deskslab`: your settings, the number of the latest version and when it was asked for, a record of
+moved files (needed to undo), copies of the pictures you add, a copy of your old desktop picture, drawn wallpapers, and
+a small log that can contain file names. The log is deleted and started again when it passes 128 KB.
 
 All of it stays on your PC. Removing Deskslab deletes the whole folder.
 
 ## When something does go online
 
-- **Help links** open this project's pages in your browser. From there, [GitHub's privacy statement][gh] applies.
+- **Help links** and **Update available** open this project's pages in your browser. From there, [GitHub's privacy statement][gh] applies.
 - **Downloading** Deskslab and **reporting a problem** also happen on GitHub, under the same statement. Reports are
   public: take names and paths you want to keep private out of the log before you attach it.
 - If Windows keeps your Desktop in **OneDrive**, your Workspace is next to it and OneDrive syncs both, as it did before.

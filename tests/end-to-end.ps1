@@ -77,16 +77,20 @@ function Picture([string] $Name) {
 
 # ---- a desktop like anybody's
 $files = [ordered] @{
-    'Invoice March.pdf' = '02 Docs'; 'Budget 2026.xlsx' = '02 Docs'; 'notes.txt' = '02 Docs'
+    'Invoice March.pdf' = '02 Docs'; 'final..version.pdf' = '02 Docs'; 'Budget 2026.xlsx' = '02 Docs'; 'notes.txt' = '02 Docs'
     'holiday.jpg' = '03 Images'; 'clip.mp4' = '04 Media'; 'archive.zip' = '06 Installers'; 'AppSetup.exe' = '06 Installers'
 }
 $umlaut = -join [char[]] (0x4E, 0x6F, 0x74, 0x69, 0x7A, 0x20, 0xFC, 0x20, 0x65E5, 0x672C, 0x2E, 0x74, 0x78, 0x74) # "Notiz ü 日本.txt"
 $files[$umlaut] = '02 Docs'
 $n = 0
 foreach ($f in $files.Keys) { $n++; [IO.File]::WriteAllText("$desktop\$f", "content $n of $f") }
-New-Item -ItemType Directory -Force "$desktop\Trip photos", "$desktop\website\.git" | Out-Null
-Set-Content "$desktop\Trip photos\a.jpg" 'a'; Set-Content "$desktop\website\index.html" 'b'
+New-Item -ItemType Directory -Force "$desktop\Trip photos", "$desktop\Constitutional\venv" | Out-Null
+Set-Content "$desktop\Trip photos\a.jpg" 'a'; Set-Content "$desktop\Constitutional\ask.py" 'b'
+Set-Content "$desktop\Constitutional\law.pdf" 'c'; Set-Content "$desktop\Some app.url" "[InternetShortcut]`r`nURL=https://example.com"
 Set-Content "$desktop\portable.exe" 'not really'
+New-Item -ItemType Directory -Force "$desktop\Thesis" | Out-Null; Set-Content "$desktop\Thesis\chapter..1.txt" 'd'
+$link = (New-Object -ComObject WScript.Shell).CreateShortcut("$desktop\My thesis.lnk")
+$link.TargetPath = "$desktop\Thesis"; $link.Save()
 function Snapshot { Get-ChildItem $desktop -Recurse -File -Force | Sort-Object FullName | ForEach-Object { "$($_.FullName) $((Get-FileHash $_.FullName).Hash)" } }
 $before = Snapshot
 $oldPicture = Wallpaper
@@ -98,8 +102,10 @@ foreach ($f in $files.Keys) {
     Check "moved: $f" ((Test-Path -LiteralPath "$workspace\$($files[$f])\$f") -and -not (Test-Path -LiteralPath "$desktop\$f"))
 }
 Check 'moved: a plain folder' (Test-Path "$workspace\05 Folders\Trip photos\a.jpg")
-Check 'a code project stays' (Test-Path "$desktop\website\index.html")
+Check 'moved: a code project, whatever it is called' (Test-Path "$workspace\01 Projects\Constitutional\ask.py")
+Check 'moved: an app shortcut' (Test-Path "$workspace\Shortcuts\Some app.url")
 Check 'a program stays' (Test-Path "$desktop\portable.exe")
+Check 'a folder that a shortcut points to stays' ((Test-Path "$desktop\Thesis") -and (Test-Path "$workspace\Shortcuts\My thesis.lnk"))
 Check 'the legal texts are with it' (Test-Path "$install\Licence and legal.txt")
 Check 'it is in the Start menu' (Test-Path "$menu\Deskslab.lnk")
 $entry = Get-ItemProperty "$registry\Uninstall\Deskslab" -ErrorAction SilentlyContinue
@@ -112,7 +118,7 @@ if ($Real) {
     Check 'it starts at sign-in, without raised rights' ($task.Principal.RunLevel -eq 'Limited' -and $task.Actions[0].Execute -eq $installed)
     Check 'the desktop picture is Deskslab''s' (Until { (Wallpaper).StartsWith($data) }) (Wallpaper)
     $net = Get-NetTCPConnection -OwningProcess (Get-Process Deskslab).Id -ErrorAction SilentlyContinue
-    Check 'no network connections' (-not $net)
+    Check 'no network connections: nobody has switched the update notice on' (-not $net)
     (New-Object -ComObject Shell.Application).MinimizeAll(); Start-Sleep 2
     Picture 'desktop'
     $null = [E2e.Win]::SetProcessDPIAware(); $null = [E2e.Win]::SetCursorPos(400, 400); Start-Sleep 1
@@ -126,6 +132,30 @@ if ($Real) {
     Check 'idle, it uses under 2 % of one core' (($b - $a) -lt 0.2) "$([math]::Round(($b - $a) * 10, 2)) %"
 }
 
+Write-Host 'Update notice'
+$settings = "$data\settings.ini"; $answer = "$data\update.ini"
+Check 'it is off until somebody chooses' (-not ((Get-Content $settings) -match '^updates='))
+Check 'then nothing is asked' ((Run $installed '--check') -eq 0 -and -not (Test-Path $answer))
+$kept = Get-Content $settings
+$kept + 'updates=1' | Set-Content $settings
+$online = try { [Net.Sockets.TcpClient]::new('github.com', 443).Dispose(); $true } catch { $false }
+if ($online) {
+    Check 'switched on, it asks GitHub' ((Run $installed '--check') -eq 0)
+    Check 'and keeps a version number' ([bool] ((Get-Content $answer) -match '^latest=\d+\.\d+\.\d+$'))
+} else { Write-Host '  skipped: this PC is offline' }
+$kept | Set-Content $settings
+
+Write-Host 'Fake libraries next to the download'
+$folder = Join-Path ([IO.Path]::GetTempPath()) "deskslab-fakes-$PID"
+New-Item -ItemType Directory -Force $folder | Out-Null
+Copy-Item $Exe "$folder\Deskslab.exe"
+$fakes = [IO.Directory]::GetFiles("$env:SystemRoot\System32", '*.dll') | ForEach-Object { [IO.Path]::GetFileName($_) }
+foreach ($f in $fakes) { [IO.File]::WriteAllText("$folder\$f", 'MZ, but not a library') }
+foreach ($page in 'setup', 'home', 'bar') {
+    Check "none of $($fakes.Count) is loaded: $page" ((Run "$folder\Deskslab.exe" '--shot', $page, "$folder\$page.png") -eq 0 -and (Test-Path "$folder\$page.png"))
+}
+if ((Split-Path $folder -Leaf) -like 'deskslab-fakes-*') { Remove-Item -LiteralPath $folder -Recurse -Force }
+
 Write-Host 'Undoing and tidying again'
 Check 'undo reports success' ((Run $installed '--undo', '--quiet') -eq 0)
 Check 'the desktop is exactly as before' (-not (Compare-Object $before (Snapshot)))
@@ -133,14 +163,27 @@ Check 'a second undo has nothing to do' ((Run $installed '--undo', '--quiet') -e
 Check 'tidy reports success' ((Run $installed '--tidy', '--quiet') -eq 0)
 [IO.File]::WriteAllText("$desktop\notes.txt", 'a new one with the same name')
 Check 'a second tidy reports success' ((Run $installed '--tidy', '--quiet') -eq 0)
+Check 'a shortcut that was tidied away still works' (Test-Path "$desktop\Thesis\chapter..1.txt")
 Check 'nothing is overwritten' ((Get-ChildItem "$workspace\02 Docs" -Filter 'notes*.txt').Count -eq 2)
 Check 'undo of the second tidy' ((Run $installed '--undo', '--quiet') -eq 0)
 Remove-Item "$desktop\notes.txt"
 
 Write-Host 'Updating over itself'
-$settings = "$data\settings.ini"
 (Get-Content $settings) -replace '^scene=.*', 'scene=stillwater' | Set-Content $settings
-Check 'an update reports success' ((Run $Exe '--install', '--quiet', '--no-tidy') -eq 0)
+# a person with an arrangement of their own, and what an old version would leave behind
+[IO.File]::WriteAllText("$desktop\mine.txt", 'left here on purpose')
+$arranged = Snapshot
+Rename-Item "$workspace\04 Media" 'Films'
+New-Item -ItemType Directory -Force "$data\stills", "$data\cache" | Out-Null
+$old = "$data\stills\aurora-1920x1200-v0.9.0.png", "$data\cache\horizon-1920x1200-v0.bin", "$install\deskslab-old-1.tmp"
+$other = "$data\stills\holiday-v0.9.0.png", "$data\stills\aurora.png", "$data\cache\notes.txt"
+$old + $other | ForEach-Object { Set-Content $_ 'x' }
+Check 'an update reports success' ((Run $Exe '--install', '--quiet') -eq 0)
+Check 'it leaves the desktop alone' (-not (Compare-Object $arranged (Snapshot)))
+Check 'it leaves the folders of the Workspace alone' ((Test-Path "$workspace\Films") -and -not (Test-Path "$workspace\04 Media"))
+Check 'what the old version left is gone' (-not ($old | Where-Object { Test-Path $_ }))
+Check 'and nothing else is' (-not ($other | Where-Object { -not (Test-Path $_) }))
+Rename-Item "$workspace\Films" '04 Media'; Remove-Item "$desktop\mine.txt"
 Check 'it keeps the settings' ((Get-Content $settings) -contains 'scene=stillwater')
 if ($Real) {
     Check 'the parts run again' ((Until { Part 'DeskslabSideBar' }) -and (Until { Part 'DeskslabWallpaperControl' }))

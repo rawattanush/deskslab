@@ -9,6 +9,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::*;
 use windows::Win32::System::ProcessStatus::EnumProcesses;
+use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::Shell::*;
@@ -72,6 +73,31 @@ pub fn program_of(pid: u32) -> Option<PathBuf> {
     }
 }
 
+/// Is there only one personal account on this PC? If Windows doesn't say, the answer is no.
+pub fn only_user() -> bool {
+    let mut people = 0;
+    unsafe {
+        let mut key = HKEY::default();
+        let path = w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList");
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &mut key).is_err() {
+            return false;
+        }
+        for i in 0.. {
+            let mut name = [0u16; 256];
+            let mut n = name.len() as u32;
+            if RegEnumKeyExW(key, i, PWSTR(name.as_mut_ptr()), &mut n, None, PWSTR::null(), None, None).is_err() {
+                break;
+            }
+            // local and Microsoft accounts, and work accounts; the others belong to services
+            let sid = String::from_utf16_lossy(&name[..n as usize]);
+            people +=
+                u32::from((sid.starts_with("S-1-5-21-") || sid.starts_with("S-1-12-1-")) && !sid.ends_with(".bak"));
+        }
+        let _ = RegCloseKey(key);
+    }
+    people == 1
+}
+
 /// The exe of every program that is running now (as far as Windows lets us see).
 pub fn running_programs() -> Vec<PathBuf> {
     let mut pids = vec![0u32; 8192];
@@ -102,6 +128,16 @@ fn execute(file: &Path, args: &str, dir: &Path) {
 /// Open a file or folder as a double-click in File Explorer would.
 pub fn open(path: &Path) {
     execute(path, "", path.parent().unwrap_or(Path::new("")));
+}
+
+/// Open a web page in the browser. `'static`: only addresses that are part of the program, never one that was read or
+/// received. From a window with administrator rights the desktop opens it instead, so the browser does not get them.
+pub fn browse(page: &'static str) {
+    if crate::setup::elevated() {
+        execute(&crate::paths::explorer(), &format!("\"{page}\""), Path::new(""));
+    } else {
+        execute(Path::new(page), "", Path::new(""));
+    }
 }
 
 /// Show a file in its folder, selected.

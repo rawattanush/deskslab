@@ -8,12 +8,12 @@ use crate::settings::Settings;
 use crate::shell::{self, Found};
 use crate::style::*;
 use crate::wall::picture;
-use crate::{log, paths::paths, setup};
+use crate::{log, paths::paths, setup, update};
 use std::cell::RefCell;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY};
@@ -44,9 +44,19 @@ struct Folder {
     inside: Vec<(String, PathBuf, bool)>,
 }
 
+/// A search result. It is a copy: the list of files is read again now and then, also while somebody is typing, and what
+/// is on the screen must stay what a click opens.
+struct Hit {
+    name: String,
+    place: String,
+    path: PathBuf,
+    glyph: char,
+}
+
 #[derive(Clone, PartialEq)]
 enum Row {
     Head,
+    Update,
     Search,
     Folder(usize),
     Item(usize, usize),
@@ -65,6 +75,7 @@ enum Act {
     Menu,
     PictureMenu(String),
     AddPicture,
+    Update,
     Focus,
 }
 
@@ -114,7 +125,7 @@ struct Bar {
     panel: Rect,
     typing: bool,
     query: String,
-    hits: Vec<usize>,
+    hits: Vec<Hit>,
     pick: usize,
     index: Arc<Mutex<Vec<Found>>>,
     index_at: Instant,
@@ -133,7 +144,10 @@ struct Bar {
     adding: bool,
     note: Option<(String, Instant)>,
     watch: u32,
-    seen: [Option<SystemTime>; 3],
+    seen: [Option<SystemTime>; 4],
+    /// There is a newer Deskslab, and when to see next whether it is time to ask.
+    newer: Option<update::Version>,
+    ask_at: Instant,
     pal_from: Pal,
     pal: Ease,
 }
@@ -299,7 +313,9 @@ impl Bar {
             adding: false,
             note: None,
             watch: 0,
-            seen: [None; 3],
+            seen: [None; 4],
+            newer: update::news(),
+            ask_at: now + Duration::from_secs(60), // signing in is busy enough
             pal_from: colours(),
             pal: Ease::new(1.0, 0.22, 0.002),
         };
@@ -395,12 +411,13 @@ impl Bar {
         self.render(g);
     }
 
-    fn stamps(&self) -> [Option<SystemTime>; 3] {
+    fn stamps(&self) -> [Option<SystemTime>; 4] {
         let d = &paths().data;
-        [stamp(d.join("settings.ini")), stamp(d.join("pictures")), stamp(self.workspace.clone())]
+        let news = stamp(update::file());
+        [stamp(d.join("settings.ini")), stamp(d.join("pictures")), stamp(self.workspace.clone()), news]
     }
 
-    /// Something changed in the window, or a folder was added. Every three seconds this compares three dates.
+    /// Something changed in the window, or a folder was added. Every three seconds this compares four dates.
     fn look_around(&mut self) {
         let now = self.stamps();
         if now[0] != self.seen[0] || now[1] != self.seen[1] {
@@ -416,6 +433,17 @@ impl Bar {
         }
         if now[2] != self.seen[2] {
             self.load();
+        }
+        if now[0] != self.seen[0] || now[3] != self.seen[3] {
+            let newer = update::news();
+            if newer != self.newer {
+                self.newer = newer;
+                self.set_moving(true);
+            }
+        }
+        if Instant::now() >= self.ask_at && !shell::shell_fullscreen() {
+            self.ask_at = Instant::now() + Duration::from_secs(600);
+            std::thread::spawn(update::ask_if_due); // starting a program can take a moment
         }
         self.seen = self.stamps();
     }
@@ -600,7 +628,14 @@ impl Bar {
 
     fn search(&mut self) {
         self.pick = 0;
-        self.hits = self.index.lock().map(|i| search(&i, &self.query)).unwrap_or_default();
+        let Ok(index) = self.index.lock() else { return };
+        let copy = |e: &Found| Hit {
+            name: e.name.clone(),
+            place: e.place.clone(),
+            path: e.path.clone(),
+            glyph: if e.is_app { '\u{E8A7}' } else { glyph_of(&e.name, e.is_dir) },
+        };
+        self.hits = search(&index, &self.query).into_iter().filter_map(|i| index.get(i)).map(copy).collect();
     }
 
     // ---- drawing
@@ -633,7 +668,12 @@ impl Bar {
         let expanded = w > 0.35;
         let searching = expanded && !self.query.is_empty();
 
-        let mut list = vec![(Row::Head, 62.0 * s), (Row::Search, 46.0 * s)];
+        let mut list = vec![(Row::Head, 62.0 * s)];
+        let update_h = if self.newer.is_some() { 42.0 * s } else { 0.0 };
+        if self.newer.is_some() {
+            list.push((Row::Update, update_h));
+        }
+        list.push((Row::Search, 46.0 * s));
         let folders_h = 42.0 * s;
         if searching {
             list.extend((0..self.hits.len()).map(|k| (Row::Hit(k), 46.0 * s)));
@@ -655,7 +695,7 @@ impl Bar {
         self.content_h = list.iter().map(|r| r.1).sum::<f32>() + extra;
         let work = shell::work_area();
         let bottom = work.bottom as f32 - 14.0 * s;
-        let closed_h = (62.0 + 46.0 + 66.0) * s + self.folders.len() as f32 * folders_h + extra;
+        let closed_h = (62.0 + 46.0 + 66.0) * s + update_h + self.folders.len() as f32 * folders_h + extra;
         let top = ((bottom + work.top as f32 - closed_h) / 2.0).max(work.top as f32 + 10.0 * s);
         let h = self.content_h.min(bottom - top).max(80.0 * s);
         if self.height.v == 0.0 {
@@ -675,10 +715,20 @@ impl Bar {
         let p = rect(x, top, x + width, top + h);
         self.panel = p;
         self.surf.alpha = (shown.clamp(0.0, 1.0) * 255.0) as u8;
-        self.surf.begin(Color::default());
+        let (cut, edge) = (14.0 * s, 6.0 * s);
+        let used = rect(p.left, p.top, p.right + edge, p.bottom + edge);
+        self.surf.begin_layered(if shown > 0.004 { used } else { Rect::default() });
         if shown > 0.004 {
-            let cut = 14.0 * s;
-            self.surf.fill_poly(&shift(chamfered(p, cut, 0.0), 6.0 * s), ember(1.0));
+            // the second slab shows only at the right and at the bottom, so the rest of it is not painted
+            let (x1, y1) = ((p.right - cut).floor() - 2.0, (p.bottom - cut).floor() - 2.0);
+            for part in [
+                rect(x1, p.top, p.right + 2.0 * edge, p.bottom + 2.0 * edge),
+                rect(p.left, y1, x1, p.bottom + 2.0 * edge),
+            ] {
+                self.surf.clip(part);
+                self.surf.fill_poly(&shift(chamfered(p, cut, 0.0), edge), ember(1.0));
+                self.surf.unclip();
+            }
             self.surf.fill_poly(&chamfered(p, cut, 0.0), ink(1.0));
             halftone(&self.surf, p, s);
             self.surf.stroke_poly(&chamfered(p, cut, 4.0 * s), paper(0.9), 1.3 * s);
@@ -717,6 +767,8 @@ impl Bar {
                 self.surf.fill(rect(p.right - 9.0 * s, y, p.right - 7.0 * s, y + size), paper(0.35 * a));
             }
             self.surf.unclip();
+        } else {
+            self.surf.forget_lines();
         }
         self.surf.end_layered(work.left, 0);
     }
@@ -728,8 +780,8 @@ impl Bar {
         self.surf.fill_poly(&slab(rect(ix - 7.0 * s, cy - 1.5 * s, ix + 7.0 * s, cy + 1.5 * s), 2.0 * s), accent(0.9));
         if a > 0.0 {
             let x = p.left + self.narrow() - 4.0 * s;
-            self.surf.text(g, label, &self.font.tag, rect(x, y, x + 120.0 * s, y + h), paper(0.4 * a), 2.0 * s);
-            let w = g.width(label, &self.font.tag, 2.0 * s);
+            let r = rect(x, y, x + 120.0 * s, y + h);
+            let w = self.surf.text(g, label, &self.font.tag, r, paper(0.4 * a), 2.0 * s);
             self.surf.line(x + w + 8.0 * s, cy, p.right - 16.0 * s, cy, paper(0.12 * a), 1.0);
         }
     }
@@ -762,6 +814,17 @@ impl Bar {
                 let y = (r.bottom - s).round() + 0.5;
                 self.surf.line(p.left + 14.0 * s, y, p.right - 16.0 * s, y, paper(0.12), 1.0);
             }
+            Row::Update => {
+                let c = if hovered { ink(1.0) } else { accent(1.0) };
+                self.surf.text(g, "\u{E777}", &f.icon, icon, c, 0.0);
+                if a > 0.0 {
+                    let name = rect(lx, r.top, rx - 48.0 * s, r.bottom);
+                    self.surf.text(g, "UPDATE AVAILABLE", &f.label, name, fade(c, a), 0.6 * s);
+                    let version = self.newer.map(|v| v.to_string()).unwrap_or_default();
+                    let c = if hovered { ink(0.62 * a) } else { paper(0.5 * a) };
+                    self.surf.text(g, &version, &f.tag_right, rect(rx - 90.0 * s, r.top, rx - 4.0 * s, r.bottom), c, s);
+                }
+            }
             Row::Search => {
                 let field = rect(p.left + 10.0 * s, cy - 16.0 * s, p.right - 14.0 * s, cy + 16.0 * s);
                 if a > 0.0 {
@@ -788,25 +851,12 @@ impl Bar {
                 }
                 let lit = hovered && !open;
                 let (fg, dim) = if lit || open { (ink(1.0), ink(0.62)) } else { (paper(0.86), paper(0.5)) };
-                match &t.num {
-                    Some(n) => self.surf.text(
-                        g,
-                        n,
-                        &f.num,
-                        icon,
-                        if lit {
-                            ember(1.0)
-                        } else if open {
-                            ink(1.0)
-                        } else {
-                            dim
-                        },
-                        0.0,
-                    ),
-                    None => {
-                        self.surf.text(g, &t.glyph.to_string(), &f.icon, icon, if lit { ink(1.0) } else { dim }, 0.0)
-                    }
-                }
+                let (mark, font, c) = match &t.num {
+                    Some(n) if lit => (n.clone(), &f.num, ember(1.0)),
+                    Some(n) => (n.clone(), &f.num, if open { ink(1.0) } else { dim }),
+                    None => (t.glyph.to_string(), &f.icon, if lit { ink(1.0) } else { dim }),
+                };
+                self.surf.text(g, &mark, font, icon, c, 0.0);
                 if a > 0.0 {
                     let name = rect(lx, r.top, rx - 64.0 * s, r.bottom);
                     self.surf.text(g, &t.label.to_uppercase(), &f.label, name, fade(fg, a), 0.6 * s);
@@ -844,16 +894,13 @@ impl Bar {
                 self.surf.text(g, name, &f.small, rect(x + 22.0 * s, r.top, rx, r.bottom), c2, 0.0);
             }
             Row::Hit(k) => {
-                let Some(&at) = self.hits.get(*k) else { return };
-                let Ok(index) = self.index.lock() else { return };
-                let Some(e) = index.get(at) else { return };
+                let Some(e) = self.hits.get(*k) else { return };
                 let chosen = *k == self.pick && self.typing;
                 if chosen {
                     self.surf.fill_poly(&bar, accent(a));
                 }
                 let lit = hovered || chosen;
-                let icon_char = if e.is_app { '\u{E8A7}' } else { glyph_of(&e.name, e.is_dir) };
-                self.surf.text(g, &icon_char.to_string(), &f.icon, icon, if lit { ink(1.0) } else { paper(0.55) }, 0.0);
+                self.surf.text(g, &e.glyph.to_string(), &f.icon, icon, if lit { ink(1.0) } else { paper(0.55) }, 0.0);
                 let c = |x: f32| if lit { ink((x + 0.2).min(1.0) * a) } else { paper(x * a) };
                 self.surf.text(g, &e.name, &f.small, rect(lx, r.top + 5.0 * s, rx, cy + 2.0 * s), c(0.92), 0.0);
                 self.surf.text(g, &e.place, &f.sub, rect(lx, cy, rx, r.bottom - 5.0 * s), c(0.4), 0.0);
@@ -938,8 +985,7 @@ impl Bar {
     }
 
     fn hit_path(&self, k: usize) -> Option<PathBuf> {
-        let at = *self.hits.get(k)?;
-        self.index.lock().ok()?.get(at).map(|e| e.path.clone())
+        self.hits.get(k).map(|h| h.path.clone())
     }
 
     fn go(&mut self, p: Option<PathBuf>, f: fn(PathBuf) -> Act) -> Act {
@@ -950,6 +996,10 @@ impl Bar {
     fn click(&mut self, g: &Gfx, row: &Row, x: f32) -> Act {
         match row {
             Row::Head => {}
+            Row::Update => {
+                self.hide();
+                return Act::Update;
+            }
             Row::Scenes if self.wide.v > 0.5 => match self.scene_hover {
                 Some(i) if i == self.scenes.len() => {
                     if !self.adding {
@@ -1010,7 +1060,7 @@ impl Bar {
                 Some(s) => Act::PictureMenu(s.key.clone()),
                 None => Act::Menu,
             },
-            Row::Search | Row::Head => Act::Menu,
+            Row::Search | Row::Head | Row::Update => Act::Menu,
         }
     }
 
@@ -1091,7 +1141,8 @@ impl Bar {
             _ => return Act::None,
         }
         // keep the chosen line in view
-        let y = (112.0 + 46.0 * self.pick as f32) * self.s;
+        let head = if self.newer.is_some() { 154.0 } else { 112.0 };
+        let y = (head + 46.0 * self.pick as f32) * self.s;
         let room = self.panel.bottom - self.panel.top;
         self.scroll.to = self.scroll.to.clamp((y + 60.0 * self.s - room).max(0.0), y.max(0.0));
         self.set_moving(true);
@@ -1212,6 +1263,7 @@ fn run(h: HWND, act: Act) {
         Act::Open(p) => shell::open(&p),
         Act::Reveal(p) => shell::reveal(&p),
         Act::Focus => shell::bring_to_front(h),
+        Act::Update => shell::browse(update::PAGE),
         Act::Menu => menu(h),
         Act::PictureMenu(key) => {
             if popup(h, &[(1, "Remove from Deskslab (keeps your picture)", false)]) == 1 {
@@ -1366,5 +1418,143 @@ mod tests {
         assert!(at_edge(p(2, 500), 1080, true));
         assert!(!at_edge(p(-300, 500), 1080, true), "on the other screen");
         assert!(!at_edge(p(0, 1500), 1080, false), "below the main screen");
+    }
+
+    /// The bar on a hidden window, with a made-up Workspace. What a click would open is only returned, not opened.
+    fn bar(name: &str) -> (Gfx, Bar) {
+        unsafe extern "system" fn quiet(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            DefWindowProcW(h, m, w, l)
+        }
+        let dir = std::env::temp_dir().join(format!("deskslab-bar-{name}-{}", std::process::id()));
+        for d in ["01 Projects/website", "02 Docs/2026", "03 A folder with quite a long name", "Shortcuts", "_Hidden"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        for i in 0..60 {
+            std::fs::write(dir.join(format!("02 Docs/note {i} about something or other.txt")), "").unwrap();
+        }
+        unsafe {
+            use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); // the wallpaper tiles are read with it
+            let class = w!("Deskslab.Test");
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(quiet), lpszClassName: class, ..Default::default() });
+            let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            let h = CreateWindowExW(ex, class, None, WS_POPUP, 0, 0, 1, 1, None, None, None, None).unwrap();
+            let g = Gfx::new().unwrap();
+            let mut b = Bar::new(&g, h).unwrap();
+            b.workspace = dir;
+            b.seen = b.stamps();
+            (b.folders, b.in_workspace) = read_folders(&b.workspace, &[]);
+            shell::build_index_now(&b.index, &b.workspace);
+            (g, b)
+        }
+    }
+
+    fn finish(b: Bar) {
+        std::thread::sleep(std::time::Duration::from_millis(300)); // folders may still be being read
+        assert!(b.workspace.starts_with(std::env::temp_dir()));
+        let _ = std::fs::remove_dir_all(&b.workspace);
+        let _ = unsafe { DestroyWindow(b.hwnd) };
+    }
+
+    struct Dice(u64);
+
+    impl Dice {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+        fn roll(&mut self, n: u32) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 20) as u32 % n
+        }
+    }
+
+    /// One thing that a person, Windows or another program could do at any time.
+    fn anything(d: &mut Dice, g: &Gfx, b: &mut Bar) {
+        let (x, y) = (d.roll((330.0 * b.s) as u32) as i32 - 5, d.roll(b.sh as u32 + 10) as i32 - 5);
+        let at = LPARAM((((y & 0xFFFF) << 16) | (x & 0xFFFF)) as isize);
+        let mut send = |m: u32, w: usize| {
+            // a click on a wallpaper would really change it
+            if m != WM_LBUTTONUP || b.scene_hover.is_none() {
+                b.message(g, m, WPARAM(w), at);
+            }
+        };
+        match d.roll(37) {
+            0..=9 => send(WM_MOUSEMOVE, 0),
+            10..=14 => {
+                send(WM_MOUSEMOVE, 0);
+                send(WM_LBUTTONUP, 0);
+            }
+            15 => send(WM_LBUTTONUP, 0),
+            16 => send(WM_RBUTTONUP, 0),
+            17..=18 => send(WM_MOUSEWHEEL, ([120i16, -240][d.roll(2) as usize] as u16 as usize) << 16),
+            19..=21 => {
+                send(WM_CHAR, ['n', 'o', 't', ' ', '\u{8}', '1', '\u{E9}', '\u{4E2D}'][d.roll(8) as usize] as usize)
+            }
+            22..=23 => send(WM_KEYDOWN, [VK_ESCAPE, VK_DOWN, VK_UP, VK_RETURN][d.roll(4) as usize].0 as usize),
+            24 => send(WM_MOUSELEAVE, 0),
+            25 => send(WM_ACTIVATE, d.roll(2) as usize),
+            26 => send(WM_READY, 0),
+            27 => send(setup::WM_CHANGED, 0),
+            28 => b.hide(),
+            29..=31 => b.reveal(),
+            32 => b.pin(d.roll(3) == 0),
+            // folders and files disappear
+            33 => b.folders.truncate(1 + d.roll(9) as usize),
+            34 => b.load(),
+            35 => b.newer = (d.roll(3) > 0).then(update::Version::long),
+            _ => b.index.lock().unwrap().truncate(d.roll(60) as usize),
+        }
+        for _ in 0..d.roll(4) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            b.animate(g);
+        }
+    }
+
+    #[test]
+    fn results_stay_when_files_are_read_again() {
+        let (g, mut b) = bar("results");
+        (b.query, b.typing) = ("note 7".into(), true);
+        b.search();
+        let was: Vec<PathBuf> = (0..b.hits.len()).filter_map(|k| b.hit_path(k)).collect();
+        assert!(was[0].ends_with("note 7 about something or other.txt"), "{was:?}");
+        b.index.lock().unwrap().reverse();
+        assert_eq!((0..was.len()).filter_map(|k| b.hit_path(k)).collect::<Vec<_>>(), was);
+        b.index.lock().unwrap().clear();
+        b.render(&g);
+        assert_eq!((0..was.len()).filter_map(|k| b.hit_path(k)).collect::<Vec<_>>(), was);
+        finish(b);
+    }
+
+    #[test]
+    fn painting_only_what_changed_is_enough() {
+        let (g, mut b) = bar("parts");
+        let (mut d, mut seen) = (Dice::new(77), 0);
+        for i in 0..400 {
+            anything(&mut d, &g, &mut b);
+            b.render(&g);
+            let part = b.surf.image().px;
+            b.surf.repaint();
+            b.surf.forget_lines();
+            b.render(&g);
+            // shrunken pictures may be rounded to the next shade
+            let same = part.iter().zip(&b.surf.image().px).all(|(a, b)| a.abs_diff(*b) <= 1);
+            assert!(same, "frame {i}");
+            seen += (b.show.v > 0.004) as i32;
+        }
+        assert!(seen > 100);
+        finish(b);
+    }
+
+    #[test]
+    fn any_input_is_survived() {
+        let (g, mut b) = bar("input");
+        let mut d = Dice::new(0x9E37_79B9);
+        let start = Instant::now();
+        while start.elapsed().as_secs() < 3 {
+            anything(&mut d, &g, &mut b);
+        }
+        finish(b);
     }
 }

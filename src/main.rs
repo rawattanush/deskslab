@@ -14,6 +14,7 @@
 //! | `--undo --quiet`      | put the last tidied files back                                   |
 //! | `--start`             | used at sign-in: start what is switched on                       |
 //! | `--bar`, `--wallpaper`| one part (started by Deskslab itself)                            |
+//! | `--check`             | ask GitHub for the latest version, if switched on and it is time |
 //! | `--draw`, `--shot`    | pictures of the wallpapers and pages, for the documentation      |
 //!
 //! Quiet commands end with exit code 0 when all went well, 1 when not; the log file has the details.
@@ -30,6 +31,7 @@ mod setup;
 mod shell;
 mod style;
 mod tidy;
+mod update;
 mod wall;
 mod window;
 
@@ -42,8 +44,11 @@ use windows::Win32::System::LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRA
 type Outcome = Result<(), String>;
 
 fn main() {
-    // Look for system libraries in System32 only: a file planted next to a downloaded exe must never be loaded.
-    let _ = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    // Look for system libraries in System32 only: a file planted next to a downloaded exe must never be loaded. This
+    // has to come first; build.rs makes sure that no library but the core of Windows is loaded before.
+    if unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) }.is_err() {
+        std::process::exit(1);
+    }
     std::panic::set_hook(Box::new(|p| log::note(&format!("stopped by an error in the program: {p}"))));
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
 
@@ -53,6 +58,7 @@ fn main() {
         Some("--start") => setup::start_all().map_err(|e| e.message()),
         Some("--bar") => bar::main().map_err(|e| e.message()),
         Some("--wallpaper") => wall::main(&args).map_err(|e| e.message()),
+        Some("--check") => update::main(),
         Some("--install") if has("--quiet") => install(!has("--no-tidy")),
         Some("--uninstall") if has("--quiet") => problems(setup::uninstall(has("--files-back"), &mut |_| {})),
         Some("--tidy") if has("--quiet") => tidy(),
@@ -79,14 +85,11 @@ fn scan(workspace: &Path) -> Result<tidy::Plan, String> {
     tidy::scan(&paths::paths().desktop, &tidy::Around::here(workspace)).map_err(|e| e.to_string())
 }
 
-fn usual() -> Vec<Kind> {
-    Kind::ALL.into_iter().filter(|k| k.on_by_default()).collect()
-}
-
 fn install(with_tidy: bool) -> Outcome {
     let settings = Settings::load();
+    let with_tidy = with_tidy && !paths::paths().is_installed(); // an update leaves the desktop as it is
     let workspace = tidy::choose_workspace(&paths::paths().desktop, &settings.workspace);
-    let tidy = if with_tidy { Some((scan(&workspace)?, usual())) } else { None };
+    let tidy = if with_tidy { Some((scan(&workspace)?, Kind::ALL.to_vec())) } else { None };
     let out = setup::install(&setup::Choices { settings, tidy }, &mut |_, _| {})?;
     problems(out.notes)
 }
@@ -98,7 +101,7 @@ fn tidy() -> Outcome {
     let w = Settings::load().workspace;
     let plan = scan(&w)?;
     tidy::make_workspace(&w).map_err(|e| e.to_string())?;
-    setup::tidy_now(&plan, &usual(), &w, &mut |_, _| {}).map(|_| ()).map_err(|e| e.to_string())
+    setup::tidy_now(&plan, &Kind::ALL, &w, &mut |_, _| {}).map(|_| ()).map_err(|e| e.to_string())
 }
 
 fn undo() -> Outcome {

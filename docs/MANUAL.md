@@ -46,14 +46,14 @@ Inside the Workspace:
 
 | Folder | What goes there |
 |---|---|
-| `01 Projects` | code files, and code projects if you pick them |
+| `01 Projects` | code files, and folders that hold a code project |
 | `02 Docs` | PDF, Word, Excel, slides, notes, web pages |
 | `03 Images` | photos, screenshots, drawings |
 | `04 Media` | music and videos |
 | `05 Folders` | folders that were on the desktop |
 | `06 Installers` | setup files, zips and other archives |
 | `07 Other` | everything else |
-| `Shortcuts` | app shortcuts, if you pick them |
+| `Shortcuts` | app shortcuts |
 
 Rename or add folders as you like. The side bar shows whatever is there; a number at the start of a name sets its place.
 
@@ -96,7 +96,15 @@ the side bar.
 or the system points to, keys and password files, virtual disks and databases, links, and hidden files. They could stop
 working in a new place.
 
-**What moves only if you pick it:** app shortcuts and code projects.
+**How it knows a code project:** by what is in the folder, never by its name. Program files such as `main.py`, a `venv`,
+`.git` or `package.json`, or parts like `frontend` and `backend` make it a project. A folder of mostly documents or photos
+with a stray script in it stays an ordinary folder. To leave projects or shortcuts where they are, click their chip.
+
+**After a project has moved:** open it from its new place in your editor. A Python environment (`venv`) remembers its old
+place, so `activate` and `pip` can stop working; delete the `venv` folder and create it again, or use **Put it back**.
+
+**Shortcuts of all users:** many installers put their shortcut on a desktop that every user of the PC shares. Deskslab
+moves these too if you are the only user and Windows allows it. Otherwise they stay, and the list says why.
 
 **Undo:** **Put it back** returns the files of the latest tidy to the desktop. Press it again for the one before. A file you
 have since moved, renamed or deleted yourself is left as it is. If the desktop has a new file with the same name, the old
@@ -106,8 +114,17 @@ Files are moved, not copied, and each move is written down before it happens. A 
 
 ## Updating and removing
 
-**Update:** download the new version and open it. Your settings and files stay. Deskslab never looks for updates itself; to
-hear about them, choose **Watch → Custom → Releases** on the project page.
+**Update:** download the new version and open it. Your settings, your Workspace as you have arranged it, and everything on
+your desktop stay as they are; **Tidy my desktop** is off unless you switch it on. What the old version leaves behind, the
+program and the wallpapers it drew, is deleted. The downloaded file is not needed after setup.
+
+**Update notice:** while it is on, Deskslab asks GitHub once a day whether there is a new version. If there is, the side bar
+and the window show **Update available**; a click opens the download page. It only looks at finished releases, and never
+downloads or installs anything by itself. If the switch says **No answer from GitHub lately**, something on the network is
+in the way, such as a proxy; then choose **Watch → Custom → Releases** on the project page to hear about new versions.
+
+Get new versions [from the project page](https://github.com/rawattanush/deskslab/releases/latest) only, never from a
+message, an advert or another site.
 
 **Remove:** open Deskslab and choose **Remove Deskslab**, or use Installed apps in Windows. Tick **Put my files back first**
 if you want the desktop as it was. Otherwise the Workspace simply stays, with your files in it. Your old desktop picture
@@ -129,7 +146,8 @@ Hardly. While the desktop is in view it uses 0 to 2 % of one processor core and 
 as a window covers the desktop, nothing. On battery saver the wallpaper stands still.
 
 **Does it go online?**
-Never. [Privacy policy](../PRIVACY.md).
+Only for the update notice: once a day it asks GitHub for the latest version number and sends nothing about you. Switch it
+off and Deskslab never goes online. [Privacy policy](../PRIVACY.md).
 
 **Can I use it on two screens?**
 Yes. The side bar and the live wallpaper are on the main screen; the others show a still picture.
@@ -162,11 +180,14 @@ You use it [at your own risk](../DISCLAIMER.md), like most free software. Keep a
 
 | Command | What it does |
 |---|---|
-| `Deskslab.exe --install --quiet` | sets up for the current user, and tidies the desktop |
+| `Deskslab.exe --install --quiet` | sets up for the current user and tidies the desktop; an update leaves the desktop alone |
 | `Deskslab.exe --install --quiet --no-tidy` | sets up and leaves the desktop alone |
 | `Deskslab.exe --tidy --quiet` | tidies |
 | `Deskslab.exe --undo --quiet` | puts the latest tidied files back |
 | `Deskslab.exe --uninstall --quiet` | removes it; add `--files-back` to undo tidying first |
+
+Setup without a window leaves the update notice off. To switch it on, add the line `updates=1` to `settings.ini` in
+`%LOCALAPPDATA%\Deskslab`.
 
 The exit code is 0 when all went well and 1 when not; the log has the details. The rest of the command line is described at
 the top of [`src/main.rs`](../src/main.rs).

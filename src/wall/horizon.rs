@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::image::{q8, Img};
 use super::noise::{fbm, hash3, unit, Rng};
 
-const CACHE_VER: u32 = 1;
+pub const CACHE_VER: u32 = 1;
 pub const RMAX: f32 = 32.0; // radii are stored as r / RMAX in 16 bits
 const D_CAM: f64 = 44.0; // camera distance (units of the Schwarzschild radius: horizon r = 1)
 const ELEV: f64 = 0.085; // camera height above the disk plane (rad): just above the gas

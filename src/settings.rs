@@ -10,6 +10,8 @@ pub struct Settings {
     pub autostart: bool,
     /// Keep the side bar on screen instead of sliding away.
     pub pinned: bool,
+    /// Ask GitHub once a day for the latest version. `None`: nobody has chosen yet, which counts as no.
+    pub updates: Option<bool>,
     pub scene: String,
     pub workspace: PathBuf,
 }
@@ -21,6 +23,7 @@ impl Default for Settings {
             wallpaper: true,
             autostart: true,
             pinned: false,
+            updates: None,
             scene: "horizon".into(),
             workspace: PathBuf::new(),
         }
@@ -46,6 +49,7 @@ impl Settings {
                 "wallpaper" => s.wallpaper = on,
                 "autostart" => s.autostart = on,
                 "pinned" => s.pinned = on,
+                "updates" => s.updates = Some(on),
                 "scene" if is_key(v) => s.scene = v.into(),
                 "workspace" if Path::new(v).is_absolute() => s.workspace = v.into(),
                 _ => {}
@@ -56,8 +60,9 @@ impl Settings {
 
     fn text(&self) -> String {
         let f = |b: bool| b as u8;
+        let updates = self.updates.map(|on| format!("updates={}\r\n", f(on))).unwrap_or_default();
         format!(
-            "bar={}\r\nwallpaper={}\r\nautostart={}\r\npinned={}\r\nscene={}\r\nworkspace={}\r\n",
+            "bar={}\r\nwallpaper={}\r\nautostart={}\r\npinned={}\r\n{updates}scene={}\r\nworkspace={}\r\n",
             f(self.bar),
             f(self.wallpaper),
             f(self.autostart),
@@ -65,6 +70,11 @@ impl Settings {
             self.scene,
             self.workspace.display()
         )
+    }
+
+    /// Only a clear yes lets Deskslab go online.
+    pub fn wants_updates(&self) -> bool {
+        self.updates == Some(true)
     }
 
     /// Written beside the old file and swapped in, so a power cut can't leave half a file.
@@ -103,10 +113,26 @@ mod tests {
             wallpaper: true,
             autostart: false,
             pinned: true,
+            updates: Some(false),
             scene: "aurora".into(),
             workspace: "C:\\Users\\Zoë\\Workspace".into(),
         };
         assert_eq!(Settings::parse(&s.text()), s);
+    }
+
+    #[test]
+    fn going_online_needs_a_clear_yes() {
+        let wants = |t: &str| Settings::parse(t).wants_updates();
+        assert!(wants("updates=1"));
+        for t in
+            ["", "bar=1", "updates=", "updates=0", "updates=2", "updates=11", "updates=yes", "Updates=1", "updates"]
+        {
+            assert!(!wants(t), "{t}");
+        }
+        // settings written by 1.0.0 stay without an answer until somebody gives one
+        let old = Settings::parse("bar=1\r\npinned=0\r\n");
+        assert_eq!(old.updates, None);
+        assert!(!old.text().contains("updates"));
     }
 
     #[test]
