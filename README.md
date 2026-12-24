@@ -4,6 +4,7 @@
 <p align="center">
   <a href="https://github.com/rawattanush/deskslab/releases/latest/download/Deskslab.exe"><b>Download for Windows</b></a>
   &nbsp;·&nbsp; <a href="docs/MANUAL.md">Manual</a>
+  &nbsp;·&nbsp; <a href="CHANGELOG.md">What's new</a>
   &nbsp;·&nbsp; <a href="https://github.com/rawattanush/deskslab/actions/workflows/ci.yml"><img src="https://github.com/rawattanush/deskslab/actions/workflows/ci.yml/badge.svg" alt="Checks" align="top"></a>
 </p>
 
@@ -15,10 +16,14 @@
 wallpapers and how busy your PC is slide in; move away and they are gone. Drag a file to the edge and drop it on a
 folder to put it there.
 
-**Live wallpapers.** Sixteen come with it, each with motion of its own, and you can add your own pictures. The side bar
-takes on the colours of the one you choose. They draw only while you can see the desktop.
+**Nothing but the wallpaper.** Deskslab hides the desktop icons, unless you untick that during setup. Everything is still
+there, in the side bar, and a dot shows where something new has arrived. The icons come back when you switch the bar off.
 
-![Four of the wallpapers moving](docs/motion.webp)
+**Live wallpapers.** Nineteen come with it, each with motion of its own: waves run up a beach, a breeze goes through the
+jungle, cats blink. You can add your own pictures, too. The side bar takes on the colours of the one you choose. They draw
+only while you can see the desktop.
+
+![Six of the wallpapers moving](docs/motion.webp)
 
 **A tidy desktop.** Files on the desktop move into a `Workspace` folder, sorted into documents, images, projects and so on.
 You see the whole list first. Nothing is deleted or overwritten, and one click puts everything back. If you like, Deskslab
@@ -59,10 +64,11 @@ It is written in Rust and draws with Windows' own Direct2D and Direct3D. There i
 
 ## The wallpapers
 
-![All sixteen wallpapers](docs/wallpapers.jpg)
+![All nineteen wallpapers](docs/wallpapers.jpg)
 
 Horizon, Aurora, Night Rain and Swell are computed while they run; Horizon traces light around a black hole. The others are
-pictures with hand-made motion, and those pictures [have their own terms](assets/scenes/README.md).
+pictures with hand-made motion, and those pictures [have their own terms](assets/scenes/README.md). The empty place is for
+a picture of your own.
 
 ## Take part
 
