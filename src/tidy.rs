@@ -899,7 +899,7 @@ fn move_free(
         match rename_only(from, &to) {
             Ok(()) => return Ok(Ok(to)),
             Err(80 | 183) => continue, // something took the name in the meantime
-            Err(code) => return Ok(Err(reason(code))),
+            Err(code) => return Ok(Err(reason(code, from))),
         }
     }
     Ok(Err("too many things have the same name".into()))
@@ -928,8 +928,13 @@ fn wide(p: &Path) -> Vec<u16> {
     prefix.encode_utf16().chain(path).chain([0]).collect()
 }
 
-fn reason(code: u32) -> String {
+fn reason(code: u32, from: &Path) -> String {
+    // for a folder Windows gives the same answer when it may not move and when something in it is open
+    let allowed = || open_for(from, DELETE).err().and_then(|e| e.raw_os_error()) != Some(5);
     match code {
+        5 | 32 | 33 if from.is_dir() && allowed() => {
+            "something in it is open in another program, such as an editor or a terminal".into()
+        }
         32 | 33 => "it is open in another program".into(),
         5 => "Windows did not allow it (it may be open, or protected)".into(),
         2 | 3 => "it is no longer there".into(),
@@ -1177,6 +1182,34 @@ mod tests {
         assert_eq!(open_records(&pc.at("records")).len(), 1);
         assert_eq!(pc.undo().moved, 1);
         assert!(pc.at("Desktop/free.txt").is_file());
+    }
+
+    #[test]
+    fn a_folder_in_use_says_so() {
+        use std::os::windows::process::CommandExt;
+        let pc = Pc::new();
+        let open = pc.file("Desktop/GraphRAG/src/main.py");
+        pc.file("Desktop/guardsql/pyproject.toml");
+        let hold = File::open(open).unwrap();
+        // a program that was started in the folder, as a terminal is
+        let find = Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32\\PING.EXE");
+        let mut terminal = std::process::Command::new(find)
+            .args(["-n", "60", "127.0.0.1"])
+            .current_dir(pc.at("Desktop/guardsql"))
+            .creation_flags(0x0800_0000) // no window
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // it opens its folder only once it runs, so wait for its first word
+        std::io::Read::read_exact(terminal.stdout.as_mut().unwrap(), &mut [0]).unwrap();
+        let plan = pc.scan();
+        let r = pc.tidy(&plan, &|_| true);
+        let _ = terminal.kill();
+        let _ = terminal.wait();
+        assert_eq!((plan.count(Kind::Projects), r.moved, r.left.len()), (2, 0, 2));
+        assert!(r.left.iter().all(|s| s.why.contains("something in it is open")), "{:?}", r.left);
+        drop(hold);
+        assert_eq!(pc.tidy(&pc.scan(), &|_| true).moved, 2);
     }
 
     #[test]
@@ -1558,7 +1591,9 @@ mod tests {
         let pc = Pc::new();
         fs::create_dir(pc.at("Real")).unwrap();
         // a junction needs no special rights
+        use std::os::windows::process::CommandExt;
         let made = std::process::Command::new("cmd")
+            .creation_flags(0x0800_0000) // no window
             .args(["/c", "mklink", "/J"])
             .arg(pc.at("Desktop").join("Link"))
             .arg(pc.at("Real"))
