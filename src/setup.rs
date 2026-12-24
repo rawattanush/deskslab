@@ -535,11 +535,25 @@ pub struct Outcome {
     pub notes: Vec<String>,
 }
 
-/// Put a file in place, moving a running older one out of the way first (Windows allows renaming it, not replacing).
+/// Put a file in place. A virus scanner may hold a program that was just written, so this tries for about three seconds.
 fn place_program(from: &Path, to: &Path) -> io::Result<()> {
     if same(from, to) {
         return Ok(());
     }
+    for wait in [50, 100, 200, 400, 800, 1600] {
+        match place_now(from, to) {
+            // access denied, in use, locked, looked into
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33 | 1224)) => {
+                std::thread::sleep(Duration::from_millis(wait))
+            }
+            r => return r,
+        }
+    }
+    place_now(from, to)
+}
+
+/// Moves a running older one out of the way first (Windows allows renaming it, not replacing).
+fn place_now(from: &Path, to: &Path) -> io::Result<()> {
     let bytes = fs::read(from)?;
     let new = to.with_extension("new");
     fs::write(&new, &bytes)?;
@@ -876,6 +890,28 @@ fn remove_own_folder(dir: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_that_is_held_for_a_moment_is_put_in_place() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("deskslab-held-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("from.exe"), dir.join("to.exe"));
+        fs::write(&from, "new").unwrap();
+        fs::write(&to, "old").unwrap();
+        let held = fs::File::options().create(true).append(true).share_mode(0).open(dir.join("to.new")).unwrap();
+        let scanner = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        place_program(&from, &to).unwrap();
+        scanner.join().unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"new");
+        // what does not go away by itself is still an error, and at once
+        let t = Instant::now();
+        assert!(place_program(&dir.join("gone.exe"), &to).is_err() && t.elapsed() < Duration::from_secs(2));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn task_text_is_escaped() {
