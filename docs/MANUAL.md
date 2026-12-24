@@ -68,10 +68,24 @@ Rename or add folders as you like. The side bar shows whatever is there; a numbe
 | open a file | click it |
 | open a folder in Explorer | right-click it, or click the small arrow that appears on it |
 | show a file in Explorer | right-click it |
+| open **This PC** or the **Recycle Bin** | click it, below your folders |
+| put something in a folder | drag it to the left edge of the screen, wait for the bar, and drop it on the folder |
+| tidy the desktop at once | click **Tidy the desktop**; **Undo** appears next to it for 20 seconds |
+| see how busy the PC is | look at the numbers under the date: processor, graphics chip, memory, battery |
+| see which programs use most | click a number; click it again to close the list |
+| open Task Manager | right-click the numbers |
 | search | click the magnifier and type; `↑` `↓` choose, `Enter` opens, `Esc` clears |
 | keep it on screen | right-click the top and choose **Keep the bar visible** |
 | open settings | right-click the top and choose **Settings** |
 | close it until you sign in again | right-click the top and choose **Close until next sign-in** |
+
+What you drop is moved, not copied, and only within one drive: use Explorer for a USB stick or another disk. With `Ctrl` held
+down, or from a program that only gives out copies, nothing happens.
+
+**The numbers** are new every second and turn to the bar's colour from 90 %, the battery from 20 % down. A battery or
+graphics chip that the PC does not have is left out. Several processes of one program count together. Task Manager can
+show slightly different numbers, because it looks at other moments. While the bar is away, nothing is measured except a
+glance at processor, memory and battery every three seconds, so that the first number is right.
 
 It stays away during games and presentations. When a video or another window fills the screen, hold the mouse at the edge a
 moment longer.
@@ -89,8 +103,16 @@ over remote desktop. On a PC without a suitable graphics chip it is a still pict
 
 ## Tidying the desktop
 
-New files stay on the desktop until you tidy again: open Deskslab and choose **Tidy the desktop**, or right-click the top of
-the side bar.
+Click **Tidy the desktop** in the side bar to do it at once. To see the whole list first, open Deskslab and choose **Tidy the
+desktop** there, or right-click the top of the side bar. New files stay on the desktop until you tidy again, unless you
+switch on **Keep it tidy**.
+
+**Keep it tidy:** while it is on, new things on the desktop move into the Workspace by themselves, by the same rules.
+
+- They wait until you have left them alone for ten minutes, and as long as they are open in a window.
+- A new folder waits until it has a name and something in it. `New folder` stays where it is.
+- What is on the desktop when you switch it on stays there. So does anything you put back, or bring back from the Workspace.
+- It pauses during games and presentations, and needs the side bar to be on.
 
 **What stays, always:** programs and what belongs to them, files a program is using, unfinished downloads, things a shortcut
 or the system points to, keys and password files, virtual disks and databases, links, and hidden files. They could stop
@@ -98,7 +120,8 @@ working in a new place.
 
 **How it knows a code project:** by what is in the folder, never by its name. Program files such as `main.py`, a `venv`,
 `.git` or `package.json`, or parts like `frontend` and `backend` make it a project. A folder of mostly documents or photos
-with a stray script in it stays an ordinary folder. To leave projects or shortcuts where they are, click their chip.
+with a stray script in it stays an ordinary folder. To leave projects or shortcuts where they are, click their chip. Deskslab
+remembers that for the next time.
 
 **After a project has moved:** open it from its new place in your editor. A Python environment (`venv`) remembers its old
 place, so `activate` and `pip` can stop working; delete the `venv` folder and create it again, or use **Put it back**.
@@ -106,8 +129,9 @@ place, so `activate` and `pip` can stop working; delete the `venv` folder and cr
 **Shortcuts of all users:** many installers put their shortcut on a desktop that every user of the PC shares. Deskslab
 moves these too if you are the only user and Windows allows it. Otherwise they stay, and the list says why.
 
-**Undo:** **Put it back** returns the files of the latest tidy to the desktop. Press it again for the one before. A file you
-have since moved, renamed or deleted yourself is left as it is. If the desktop has a new file with the same name, the old
+**Undo:** **Put it back** undoes the last thing Deskslab moved: a tidy, a drop on the side bar, or what **Keep it tidy** has
+moved in a day. Press it again for the one before. What you dropped goes back to the folder it came from. A file you have
+since moved, renamed or deleted yourself is left as it is. If the desktop has a new file with the same name, the old
 one comes back as `name (2)`.
 
 Files are moved, not copied, and each move is written down before it happens. A power cut in the middle loses nothing.
@@ -118,10 +142,12 @@ Files are moved, not copied, and each move is written down before it happens. A 
 your desktop stay as they are; **Tidy my desktop** is off unless you switch it on. What the old version leaves behind, the
 program and the wallpapers it drew, is deleted. The downloaded file is not needed after setup.
 
-**Update notice:** while it is on, Deskslab asks GitHub once a day whether there is a new version. If there is, the side bar
-and the window show **Update available**; a click opens the download page. It only looks at finished releases, and never
-downloads or installs anything by itself. If the switch says **No answer from GitHub lately**, something on the network is
-in the way, such as a proxy; then choose **Watch → Custom → Releases** on the project page to hear about new versions.
+**Update notice:** while it is on, Deskslab asks GitHub at each start, and every twelve hours while it is running,
+whether there is a new version. To know right away, open Deskslab and click **Check for updates now** at the top. If
+there is one, the side bar and the window show **Update available**; a click opens the download page. It only looks at
+finished releases, and never downloads or installs anything by itself. If the switch says **No answer from GitHub
+lately**, something on the network is in the way, such as a proxy; then choose **Watch → Custom → Releases** on the
+project page to hear about new versions.
 
 Get new versions [from the project page](https://github.com/rawattanush/deskslab/releases/latest) only, never from a
 message, an advert or another site.
@@ -139,15 +165,17 @@ Windows cleans it up in time, or you can delete it.
 Neither. They move to another folder on the same drive.
 
 **Does it sort new files by itself?**
-No. It moves things only when you tell it to.
+Only if you switch on [Keep it tidy](#tidying-the-desktop). It is off to begin with.
 
 **Does it slow my PC down, or drain the battery?**
 Hardly. While the desktop is in view it uses 0 to 2 % of one processor core and a few per cent of the graphics chip. As soon
-as a window covers the desktop, nothing. On battery saver the wallpaper stands still.
+as a window covers the desktop, nothing. On battery saver the wallpaper stands still. While the side
+bar is open, its numbers take 1 to 3 % of one core.
 
 **Does it go online?**
-Only for the update notice: once a day it asks GitHub for the latest version number and sends nothing about you. Switch it
-off and Deskslab never goes online. [Privacy policy](../PRIVACY.md).
+Only for the update notice: at each start, twice a day and when you click **Check for updates now**, it asks GitHub for
+the latest version number and sends nothing about you. Switch it off and Deskslab never goes online. [Privacy
+policy](../PRIVACY.md).
 
 **Can I use it on two screens?**
 Yes. The side bar and the live wallpaper are on the main screen; the others show a still picture.
@@ -186,8 +214,8 @@ You use it [at your own risk](../DISCLAIMER.md), like most free software. Keep a
 | `Deskslab.exe --undo --quiet` | puts the latest tidied files back |
 | `Deskslab.exe --uninstall --quiet` | removes it; add `--files-back` to undo tidying first |
 
-Setup without a window leaves the update notice off. To switch it on, add the line `updates=1` to `settings.ini` in
-`%LOCALAPPDATA%\Deskslab`.
+Setup without a window leaves the update notice and **Keep it tidy** off. To switch them on, put the lines `updates=1` and
+`auto=1` into `settings.ini` in `%LOCALAPPDATA%\Deskslab`.
 
 The exit code is 0 when all went well and 1 when not; the log has the details. The rest of the command line is described at
 the top of [`src/main.rs`](../src/main.rs).

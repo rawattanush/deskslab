@@ -57,32 +57,34 @@ fn places(workspace: &Path) -> Vec<Entry> {
             Some(workspace),
         ),
         entry("WHAT IS IN IT", inside.join("\n"), None),
-        entry("YOUR DESKTOP", "Anything Deskslab leaves alone stays here, and so do new files until you tidy again.", Some(&p.desktop)),
-        entry("DOWNLOADS, DOCUMENTS, PICTURES", "Never moved or sorted. The side bar only shows them.", None),
+        entry("YOUR DESKTOP", "Anything Deskslab leaves alone stays here. New things do too until you tidy again, or for a while if Keep it tidy is on.", Some(&p.desktop)),
+        entry("DOWNLOADS, DOCUMENTS, PICTURES", "Never sorted. The side bar shows them, and takes what you drop on them.", None),
         entry("WALLPAPERS YOU ADD", "Deskslab's own copies. Your original pictures are not touched.", Some(&p.data.join("pictures"))),
         entry("SETTINGS, UNDO RECORDS AND THE LOG", "Keep this folder: it is what lets Deskslab put files back.", Some(&p.data)),
         entry("THE PROGRAM", "One file. Remove it here or under Installed apps, not by hand.", Some(&p.install)),
     ]
 }
 
-const USE: [(&str, &str); 8] = [
+const USE: [(&str, &str); 10] = [
     ("OPEN THE SIDE BAR", "Push the mouse against the left edge of the screen. The bar slides in, and away again when you leave it."),
-    ("LOOK INSIDE A FOLDER", "Click its name to see what is in it, then click a file to open it. Right-click a folder to open it in Explorer, or a file to show it there."),
+    ("LOOK INSIDE A FOLDER", "Click its name to see what is in it, then click a file to open it. Right-click a folder to open it in Explorer, or a file to show it there. This PC and the Recycle Bin are below the folders."),
+    ("PUT SOMETHING IN A FOLDER", "Drag it to the left edge of the screen, wait for the side bar, and drop it on the folder. It is moved, not copied."),
+    ("SEE HOW BUSY THE PC IS", "Processor, graphics chip, memory and battery are under the date. Click a number to see which programs use most of it; right-click for Task Manager."),
     ("SEARCH", "Click the magnifier and type. It finds your apps and everything in the Workspace; Enter opens the first match, Esc clears it."),
     ("CHANGE THE WALLPAPER", "Click one of the small pictures at the bottom of the side bar. The bar takes on its colours. The + adds a picture of your own."),
-    ("TIDY THE DESKTOP AGAIN", "Right-click the top of the side bar and choose Tidy the desktop. You see every file and where it will go before anything moves."),
-    ("PUT EVERYTHING BACK", "Put it back, on the first page of this window, undoes the latest tidy. Press it again for the one before."),
-    ("UPDATE DESKSLAB", "Update available in the side bar opens the download page. Open the new file and press Update; your settings and files stay. Get it from that page only, never from a message or another site."),
+    ("TIDY THE DESKTOP AGAIN", "Click Tidy the desktop in the side bar; Undo next to it takes that back. To see every file and where it will go first, right-click the top of the side bar and choose it there."),
+    ("PUT EVERYTHING BACK", "Put it back, on the first page of this window, undoes the last thing Deskslab moved: a tidy, a drop on the side bar, or a day of keeping it tidy. Press it again for the one before."),
+    ("UPDATE DESKSLAB", "Check for updates now, on the first page of this window, looks for a new version. Update available opens the download page. Open the new file and press Update; your settings and files stay. Get it from that page only, never from a message or another site."),
     ("OPEN THIS WINDOW", "Find Deskslab in the Start menu, or right-click the top of the side bar and choose Settings."),
 ];
 
 const QUESTIONS: [(&str, &str); 8] = [
     ("ARE MY FILES COPIED OR DELETED?", "Neither. They move to another folder on the same drive. Nothing is overwritten, and every move is written down first so it can be undone."),
-    ("DOES IT SORT NEW FILES BY ITSELF?", "No. A new file stays on the desktop until you tidy again."),
+    ("DOES IT SORT NEW FILES BY ITSELF?", "Only if you switch on Keep it tidy. Then new things move once you have left them alone for 10 minutes; a new folder also waits for a name and something in it. What was there before stays, and so does what you put back."),
     ("WHY DID SOMETHING STAY ON THE DESKTOP?", "Programs, files in use and things a shortcut points to could stop working if they moved. Some app shortcuts belong to all users of the PC, and Windows lets only an administrator move those. The list before tidying gives the reason for each."),
     ("DOES IT SLOW THE PC DOWN?", "No. The wallpaper draws only while you can see the desktop. Behind a maximised window, on battery saver or with the screen locked it stops completely."),
     ("WHY IS THE WALLPAPER NOT MOVING?", "Some motion is slow, or comes now and then, like a blink. It also rests on battery saver and over remote desktop. On a PC without a suitable graphics chip it is a still picture."),
-    ("DOES IT GO ONLINE?", "Only for the update notice. Once a day it asks GitHub for the number of the latest version; nothing about you is sent, and nothing is downloaded. Switch it off on the first page and Deskslab never goes online."),
+    ("DOES IT GO ONLINE?", "Only for the update notice. At each start, twice a day and when you click, it asks GitHub for the number of the latest version; nothing about you is sent, and nothing is downloaded. Switch it off on the first page and Deskslab never goes online."),
     ("WHAT HAPPENS IF I REMOVE IT?", "The program, its settings and the wallpaper go, and your old desktop picture comes back. The Workspace and your files stay, or return to the desktop first if you choose that."),
     ("CAN I CHANGE THE WORKSPACE?", "Add, rename and remove folders inside it as you like. To move the Workspace itself, follow the steps in the manual."),
 ];

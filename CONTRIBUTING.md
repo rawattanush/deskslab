@@ -38,6 +38,8 @@ request.
 | `src/window.rs`, `src/guide.rs` | the window, and the text of its guide |
 | `src/bar.rs` | the side bar |
 | `src/tidy.rs` | sorting the desktop, and undoing it |
+| `src/auto.rs` | keeping it tidy: which new things move by themselves, and when |
+| `src/drop.rs` | dragging things onto the side bar |
 | `src/setup.rs` | installing, starting and removing |
 | `src/update.rs` | the update notice, the only part that goes online |
 | `src/wall/` | the live wallpaper; its scenes are in `scenes.rs`, `shaders/` and `assets/scenes/` |

@@ -1,19 +1,22 @@
 # Privacy policy
 
-Applies to Deskslab 1.1.0 and later (1.0.0 has no update notice and never goes online). Last changed: 24 December 2026.
+Applies to Deskslab 1.2.0 and later (1.0.0 has no update notice and never goes online). Last changed: 24 December 2026.
 
 **Deskslab collects nothing about you.** It has no account, no analytics, no advertising and no crash reports. It goes
 online for one thing only, the update notice, and you can switch that off.
 
 ## The update notice
 
-While **Update notice** is on, Deskslab asks github.com once a day for the number of its latest version, and tries again
-an hour later if there was no answer. That is all it does: nothing is downloaded or installed, and nothing about you, your
-PC, your files or the version you use is sent. As with every website, GitHub sees the internet address the question comes
-from, under [GitHub's privacy statement][gh]. Whoever runs your network can see that github.com was contacted.
+While **Update notice** is on, Deskslab asks github.com for the number of its latest version: at each start, every twelve
+hours while it is running, and when you click **Check for updates now**. If there was no answer, it tries again an hour
+later, or after ten minutes if the PC was offline. That is all it does: nothing is downloaded or installed, and nothing
+about you, your PC, your files or the version you use is sent. As with every website, GitHub sees the internet address the
+question comes from, and so can tell roughly when Deskslab is started there, under [GitHub's privacy statement][gh].
+Whoever runs your network can see that github.com was contacted.
 
 You choose during setup, and can change it at any time in Deskslab's window. While it is off, Deskslab opens no network
-connection at all. If you had version 1.0.0, it stays off until you have seen the switch.
+connection at all, and **Check for updates now** is not shown. If you had version 1.0.0, it stays off until you have seen
+the switch.
 
 ## What it reads on your PC
 
@@ -23,13 +26,19 @@ connection at all. If you had version 1.0.0, it stays off until you have seen th
   ordinary folder.
 - Shortcuts, and which programs are running, so that nothing in use is moved; and whether the PC has other
   users, who may need the shortcuts you share.
+- How busy the processor, graphics chip, memory and battery are, and, when you click one of these numbers in the side
+  bar, the names of the running programs that use most of it. They are shown there and never saved or sent.
+- With **Keep it tidy** on, also the titles of open windows, to leave a file or folder alone while you have it open. They
+  are compared with the names on your desktop and forgotten at once.
+- The names and places of files you drop on the side bar.
 - Pictures you add as wallpapers, and your present desktop picture, so it can be put back.
 
 ## What it keeps on your PC
 
 In `%LOCALAPPDATA%\Deskslab`: your settings, the number of the latest version and when it was asked for, a record of
-moved files (needed to undo), copies of the pictures you add, a copy of your old desktop picture, drawn wallpapers, and
-a small log that can contain file names. The log is deleted and started again when it passes 128 KB.
+moved files (needed to undo), a list of what stays on the desktop (while **Keep it tidy** is on), copies of the pictures
+you add, a copy of your old desktop picture, drawn wallpapers, and a small log that can contain file names. The log is
+deleted and started again when it passes 128 KB.
 
 All of it stays on your PC. Removing Deskslab deletes the whole folder.
 

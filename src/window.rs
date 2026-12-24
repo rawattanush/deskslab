@@ -11,7 +11,7 @@ use crate::setup::{self, Choices, Outcome, State, Step};
 use crate::style::*;
 use crate::tidy::{self, Kind, Plan};
 use crate::wall::picture;
-use crate::{log, shell, update};
+use crate::{auto, log, shell, update};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::size_of;
@@ -58,7 +58,9 @@ enum Id {
     Wall,
     Auto,
     Updates,
+    Keep,
     GetUpdate,
+    AskNow,
     Pin,
     Tidy,
     Of(Kind),
@@ -90,6 +92,17 @@ enum News {
     Removed(Vec<String>),
     Picture(std::result::Result<String, String>),
     Switched(bool),
+    /// GitHub was asked for the latest version. Did it answer?
+    Asked(bool),
+}
+
+/// What came of asking for a new version with a click.
+#[derive(Clone, Copy, PartialEq)]
+enum Asked {
+    Not,
+    Waiting,
+    Answered,
+    Silent,
 }
 
 /// Carries news from a working thread to the window.
@@ -149,6 +162,7 @@ struct Win {
     set: Settings,
     newer: Option<update::Version>,
     unanswered: bool,
+    asked: Asked,
     installed: bool,
     can_put_back: bool,
     plan: Option<Plan>,
@@ -198,6 +212,7 @@ impl Win {
         let scene = scene_index(&scenes, &set.scene);
         set_colours(scenes[scene].pal);
         let installed = paths().is_installed();
+        let kinds = set.kinds();
         Ok(Self {
             hwnd,
             surf: Surface::new(g, hwnd, (SIZE.0 * s).round() as i32, (SIZE.1 * s).round() as i32)?,
@@ -210,11 +225,12 @@ impl Win {
             set,
             newer: update::news(),
             unanswered: update::unanswered(),
+            asked: Asked::Not,
             installed,
             can_put_back: !tidy::open_records(&setup::records()).is_empty(),
             plan: None,
             tidy: !installed,
-            kinds: Kind::ALL.to_vec(),
+            kinds,
             scenes,
             scene,
             old_scene: scene,
@@ -398,6 +414,10 @@ impl Win {
                     self.finished();
                     self.notice = format!("That picture can't be read: {e}");
                 }
+                News::Asked(ok) => {
+                    self.asked = if ok { Asked::Answered } else { Asked::Silent };
+                    (self.newer, self.unanswered) = (update::news(), update::unanswered());
+                }
                 News::Switched(ok) => {
                     self.finished();
                     if !ok {
@@ -429,6 +449,9 @@ impl Win {
         }
         self.page = page;
         self.notice.clear();
+        if self.asked != Asked::Waiting {
+            self.asked = Asked::Not; // an old answer says nothing about now
+        }
         self.focus = None;
         self.scroll.snap(0.0);
         self.animate(true);
@@ -488,10 +511,28 @@ impl Win {
                     Settings::update(|s| s.updates = Some(on));
                     self.newer = update::news();
                     setup::changed(setup::BAR_CLASS);
-                    std::thread::spawn(update::ask_if_due);
+                    std::thread::spawn(|| update::ask(update::When::Start));
                 }
             }
+            Id::Keep => {
+                let on = !self.set.auto;
+                if live {
+                    // first what stays, then the switch: nothing that is there now may count as new
+                    if let Err(e) = auto::switched(on) {
+                        self.notice = format!("That did not work: {e}");
+                        return;
+                    }
+                    Settings::update(|s| s.auto = on);
+                    setup::changed(setup::BAR_CLASS);
+                }
+                self.set.auto = on;
+            }
             Id::GetUpdate => shell::browse(update::PAGE),
+            Id::AskNow => {
+                self.asked = Asked::Waiting;
+                let post = self.post.clone();
+                std::thread::spawn(move || post.send(News::Asked(update::ask_now())));
+            }
             Id::Pin => {
                 self.set.pinned = !self.set.pinned;
                 let on = self.set.pinned;
@@ -500,12 +541,17 @@ impl Win {
             }
             Id::Tidy => self.tidy = !self.tidy,
             Id::FilesToo => self.files_too = !self.files_too,
-            Id::Of(k) => match self.kinds.iter().position(|x| *x == k) {
-                Some(i) => {
-                    self.kinds.remove(i);
+            Id::Of(k) => {
+                match self.kinds.iter().position(|x| *x == k) {
+                    Some(i) => drop(self.kinds.remove(i)),
+                    None => self.kinds.push(k),
                 }
-                None => self.kinds.push(k),
-            },
+                let leave: Vec<Kind> = Kind::ALL.into_iter().filter(|k| !self.kinds.contains(k)).collect();
+                self.set.leave = leave.clone();
+                if self.installed {
+                    Settings::update(|s| s.leave = leave);
+                }
+            }
             Id::Scene(i) => self.choose(i),
             Id::Add => {} // opens a dialog, so the window procedure does it
             Id::SeeFiles => self.go(Page::Files),
@@ -630,8 +676,26 @@ impl Win {
         let (auto, updates) = (self.set.autostart, self.set.wants_updates());
         let half = (LEFT + RIGHT) / 2.0;
         self.switch_in(g, LEFT, half - 8.0, y, Id::Auto, auto, "START WITH WINDOWS", "Ready when you sign in");
-        let about = if updates && self.unanswered { "No answer from GitHub lately" } else { "Asks GitHub once a day" };
+        let about = match updates && self.unanswered {
+            true => "No answer from GitHub lately",
+            false => "Asks GitHub for a newer version",
+        };
         self.switch_in(g, half + 12.0, RIGHT, y, Id::Updates, updates, "UPDATE NOTICE", about);
+    }
+
+    fn keep_tidy(&mut self, g: &Gfx, y: f32) {
+        let about = match (self.set.auto, self.set.bar) {
+            (true, false) => "Only works while the side bar is on",
+            _ => "New things go into the Workspace once left alone for 10 minutes",
+        };
+        self.switch(g, y, Id::Keep, self.set.auto, "KEEP IT TIDY", about);
+    }
+
+    /// The side bar, and something about as short next to it.
+    fn bar_and(&mut self, g: &Gfx, y: f32, id: Id, on: bool, title: &str, about: &str) {
+        let half = (LEFT + RIGHT) / 2.0;
+        self.switch_in(g, LEFT, half - 8.0, y, Id::Bar, self.set.bar, "SIDE BAR", "Folders and search at the left");
+        self.switch_in(g, half + 12.0, RIGHT, y, id, on, title, about);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -833,11 +897,10 @@ impl Win {
             (concat!("VERSION ", env!("CARGO_PKG_VERSION")), "SET UP DESKSLAB")
         };
         self.heading(g, tag, title);
-        self.switch(g, 100.0, Id::Bar, self.set.bar, "SIDE BAR", "Folders and search at the left edge of the screen");
         let wall = self.set.wallpaper;
-        self.switch(g, 152.0, Id::Wall, wall, "LIVE WALLPAPER", "Moves only while you can see the desktop");
-        self.tiles(204.0, wall);
-        self.start_and_updates(g, 294.0);
+        self.bar_and(g, 100.0, Id::Wall, wall, "LIVE WALLPAPER", "Rests when it is covered");
+        self.tiles(154.0, wall);
+        self.start_and_updates(g, 244.0);
         let (total, n) = (self.plan.as_ref().map(|p| p.items.len()), self.chosen());
         let (on, about) = match total {
             None => (false, "Looking at your desktop...".to_string()),
@@ -845,10 +908,11 @@ impl Win {
             Some(n) if !self.tidy => (false, format!("{} where they are", plural(n, "item stays", "items stay"))),
             Some(_) => (true, format!("{} into {}", plural(n, "item moves", "items move"), short(&self.workspace()))),
         };
-        self.switch(g, 342.0, Id::Tidy, self.tidy && total != Some(0), "TIDY MY DESKTOP", &about);
-        let (mut x, mut y) = (LEFT, 404.0);
+        self.switch(g, 292.0, Id::Tidy, self.tidy && total != Some(0), "TIDY MY DESKTOP", &about);
+        self.keep_tidy(g, 340.0);
+        let (mut x, mut y) = (LEFT, 402.0);
         if total.unwrap_or(0) > 0 {
-            y = 396.0 + self.chips(g, 396.0, on) + 8.0;
+            y = 394.0 + self.chips(g, 394.0, on) + 8.0;
             x = self.link(g, x, y, Id::SeeFiles, "SEE EVERY FILE") + 26.0;
         }
         self.link(g, x, y, Id::ToGuide, "HOW IT WORKS");
@@ -1015,20 +1079,24 @@ impl Win {
 
     fn home_page(&mut self, g: &Gfx) {
         self.heading(g, concat!("VERSION ", env!("CARGO_PKG_VERSION")), "YOUR DESKTOP");
-        if let Some(v) = self.newer {
-            let label = format!("UPDATE AVAILABLE: {v}");
-            let w = g.width(&label, &self.font.tag, 1.6 * self.s) / self.s;
-            self.link(g, RIGHT - 12.0 - w, 24.0, Id::GetUpdate, &label);
+        let updates = self.set.wants_updates();
+        let (id, label) = match (self.newer, self.asked) {
+            (Some(v), _) => (Some(Id::GetUpdate), format!("UPDATE AVAILABLE: {v}")),
+            _ if !updates => (None, String::new()), // switched off means that it never goes online
+            (_, Asked::Not) => (Some(Id::AskNow), "CHECK FOR UPDATES NOW".into()),
+            (_, Asked::Waiting) => (None, "ASKING GITHUB...".into()),
+            (_, Asked::Answered) => (Some(Id::AskNow), "THIS IS THE LATEST VERSION".into()),
+            (_, Asked::Silent) => (Some(Id::AskNow), "NO ANSWER, TRY AGAIN".into()),
+        };
+        let x = RIGHT - 12.0 - g.width(&label, &self.font.tag, 1.6 * self.s) / self.s;
+        if let Some(id) = id {
+            self.link(g, x, 24.0, id, &label);
+        } else {
+            let r = self.r(x, 24.0, RIGHT, 44.0);
+            self.surf.text(g, &label, &self.font.tag, r, paper(0.5), 1.6 * self.s);
         }
-        self.switch(g, 100.0, Id::Bar, self.set.bar, "SIDE BAR", "Folders and search at the left edge of the screen");
-        self.switch(
-            g,
-            146.0,
-            Id::Pin,
-            self.set.pinned,
-            "KEEP IT VISIBLE",
-            "Otherwise it slides away when you leave it",
-        );
+        self.bar_and(g, 100.0, Id::Pin, self.set.pinned, "KEEP IT VISIBLE", "Otherwise it slides away");
+        self.keep_tidy(g, 146.0);
         self.start_and_updates(g, 192.0);
         let wall = self.set.wallpaper;
         self.switch(g, 238.0, Id::Wall, wall, "LIVE WALLPAPER", "Moves only while you can see the desktop");
@@ -1481,7 +1549,7 @@ pub fn main(arg: Option<&str>) -> Result<()> {
             win.scan();
         }
         if page == Page::Home {
-            std::thread::spawn(update::ask_if_due); // the side bar may be switched off
+            std::thread::spawn(|| update::ask(update::When::Start)); // the side bar may be switched off
         }
         win.render(&g);
         APP.with(|a| *a.borrow_mut() = Some(App { g, win }));
@@ -1527,7 +1595,7 @@ pub fn shot(page: &str, s: f32) -> Result<crate::wall::image::Img> {
             w.steps = c.steps().iter().enumerate().map(|(i, x)| (x.label().to_string(), at(i))).collect();
         }
         Page::Done => {
-            w.outcome = Outcome { report: tidy::Report { moved: 23, left: vec![] }, workspace, notes: vec![] }
+            w.outcome = Outcome { report: tidy::Report { moved: 23, ..Default::default() }, workspace, notes: vec![] }
         }
         Page::Failed => w.notes = vec!["Could not copy the program: the disk is full.".into()],
         _ => {}

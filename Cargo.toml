@@ -1,6 +1,6 @@
 [package]
 name = "deskslab"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 rust-version = "1.85"
 description = "A native side bar, live wallpapers and a one-click desktop tidy-up for Windows"
@@ -41,12 +41,14 @@ features = [
   "Win32_System_Com",
   "Win32_System_Com_StructuredStorage",
   "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
   "Win32_System_Ole",
   "Win32_System_Power",
   "Win32_System_ProcessStatus",
   "Win32_System_Registry",
   "Win32_System_RemoteDesktop",
   "Win32_System_SystemInformation",
+  "Win32_System_SystemServices",
   "Win32_System_TaskScheduler",
   "Win32_System_Threading",
   "Win32_UI_Controls",

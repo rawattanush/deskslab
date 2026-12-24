@@ -122,16 +122,59 @@ fn only_a_newer_version_is_news() {
 }
 
 #[test]
-fn asks_once_a_day_whatever_the_clock_does() {
+fn asks_twice_a_day_whatever_the_clock_does() {
     let now = 1_800_000_000;
-    let m = |asked, answered| Memory { asked, answered, latest: None };
-    assert!(m(0, 0).due(now));
-    assert!(!m(now, 0).due(now) && !m(now - HOUR + 1, 0).due(now)); // no answer: not before an hour is over
-    assert!(m(now - HOUR, 0).due(now));
-    assert!(!m(now - 23 * HOUR, now - 23 * HOUR).due(now));
-    assert!(m(now - 24 * HOUR, now - 24 * HOUR).due(now));
-    assert!(m(now + 99 * HOUR, now + 99 * HOUR).due(now)); // the clock was ahead
-    assert!(m(u64::MAX, u64::MAX).due(now) && !m(0, 0).due(0));
+    let due = |asked, answered| Memory { asked, answered, latest: None }.due(When::Due, now);
+    assert!(due(0, 0));
+    assert!(!due(now, 0) && !due(now - HOUR + 1, 0)); // no answer: not before an hour is over
+    assert!(due(now - HOUR, 0));
+    assert!(!due(now - 11 * HOUR, now - 11 * HOUR));
+    assert!(due(now - 12 * HOUR, now - 12 * HOUR));
+    assert!(due(now + 99 * HOUR, now + 99 * HOUR)); // the clock was ahead
+    assert!(due(u64::MAX, u64::MAX) && !Memory::default().due(When::Due, 0));
+}
+
+/// A PC that is on all day, looked at every ten minutes as the side bar does.
+#[test]
+fn a_whole_day_means_two_questions_and_every_start_one() {
+    let mut m = Memory::default();
+    let mut asked = 0;
+    let day = 1_800_000_000..1_800_000_000 + 24 * HOUR;
+    for (i, now) in day.step_by(600).enumerate() {
+        if m.due(if i == 0 { When::Start } else { When::Due }, now) {
+            (m.asked, m.answered) = (now, now);
+            asked += 1;
+        }
+    }
+    assert_eq!(asked, 2);
+
+    // a short visit an hour later asks again; starting ten times in a minute does not
+    let now = m.answered + HOUR;
+    assert!(!m.due(When::Due, now) && m.due(When::Start, now));
+    (m.asked, m.answered) = (now, now);
+    assert!((0..10).all(|i| !m.due(When::Start, now + 6 * i)) && m.due(When::Now, now));
+    assert!(m.due(When::Start, now + SOON) && m.due(When::Start, now - 1)); // the clock went back
+}
+
+#[test]
+fn without_a_connection_it_tries_again_soon() {
+    let now = 1_800_000_000;
+    let mut m = Memory { asked: now, answered: now - 20 * HOUR, latest: None };
+    m.not_connected();
+    assert!(!m.due(When::Due, now + SOON - 1) && m.due(When::Due, now + SOON));
+    let mut never = Memory::default();
+    never.not_connected();
+    assert_eq!(never.asked, 0);
+}
+
+#[test]
+fn odd_words_on_the_command_line_do_not_hurry_it() {
+    for w in [When::Due, When::Start, When::Now] {
+        assert_eq!(When::of(w.word()), w);
+    }
+    for odd in ["", "NOW", "now ", "--now", "https://evil.example", "9.9.9", "start now"] {
+        assert_eq!(When::of(odd), When::Due, "{odd:?}");
+    }
 }
 
 #[test]
@@ -153,7 +196,7 @@ fn a_damaged_memory_is_harmless() {
     }
 }
 
-/// A server on this PC that gives one answer, without the safety of HTTPS, to see what `ask` makes of it.
+/// A server on this PC that gives one answer, without the safety of HTTPS, to see what `question` makes of it.
 fn served(reply: impl Fn(&mut TcpStream) + Send + 'static) -> (Result<Vec<u16>>, String) {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = server.local_addr().unwrap().port();
@@ -176,7 +219,7 @@ fn served(reply: impl Fn(&mut TcpStream) + Send + 'static) -> (Result<Vec<u16>>,
         assert!(server.accept().is_err(), "asked a second time");
         String::from_utf8_lossy(&got).into_owned()
     });
-    let r = ask(w!("127.0.0.1"), port, PATH, WINHTTP_OPEN_REQUEST_FLAGS(0));
+    let r = question(w!("127.0.0.1"), port, PATH, WINHTTP_OPEN_REQUEST_FLAGS(0));
     (r, heard.join().unwrap())
 }
 
@@ -276,7 +319,7 @@ fn a_silent_server_does_not_hold_it_up() {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = server.local_addr().unwrap().port();
     let t = Instant::now();
-    let e = ask(w!("127.0.0.1"), port, PATH, WINHTTP_OPEN_REQUEST_FLAGS(0)).unwrap_err();
+    let e = question(w!("127.0.0.1"), port, PATH, WINHTTP_OPEN_REQUEST_FLAGS(0)).unwrap_err();
     let took = t.elapsed();
     assert!(offline(&e), "{:x}", e.code().0);
     assert!(took < Duration::from_secs(20), "{took:?}");
@@ -295,7 +338,7 @@ fn one_letter_at_a_time_does_not_hold_it_up_either() {
         }
     });
     let t = Instant::now();
-    let question = move || ask(w!("127.0.0.1"), port, PATH, WINHTTP_OPEN_REQUEST_FLAGS(0));
+    let question = move || question(w!("127.0.0.1"), port, PATH, WINHTTP_OPEN_REQUEST_FLAGS(0));
     let r = within(Duration::from_secs(2), question).map(|r| r.map_err(|e| e.code()));
     assert_eq!((r, offline(&silence())), (None, true));
     assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());

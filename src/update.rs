@@ -1,4 +1,4 @@
-//! The update notice: once a day, ask GitHub for the number of this project's latest version.
+//! The update notice: at each start and every twelve hours, ask GitHub for the number of this project's latest version.
 //!
 //! This is the only part of Deskslab that goes online. It downloads and installs nothing: all that can come out of it
 //! is three small numbers, and a click on the notice opens the address below, which is fixed when the program is
@@ -21,9 +21,9 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::core::*;
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, WIN32_ERROR};
+use windows::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0, WIN32_ERROR};
 use windows::Win32::Networking::WinHttp::*;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
 
 /// The page a click on the notice opens. Always this one, whatever GitHub answered.
 pub const PAGE: &str = "https://github.com/rawattanush/deskslab/releases/latest";
@@ -33,6 +33,33 @@ const PATH: PCWSTR = w!("/rawattanush/deskslab/releases/latest");
 const RELEASE: &str = "https://github.com/rawattanush/deskslab/releases/tag/v";
 
 const HOUR: u64 = 3600;
+/// Starting over and over does not mean asking over and over.
+const SOON: u64 = HOUR / 6;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum When {
+    /// Deskslab is running: twice a day is enough.
+    Due,
+    /// Deskslab, or its window, has just started. Many people use their PC only now and then.
+    Start,
+    /// Somebody has clicked and waits for the answer.
+    Now,
+}
+
+impl When {
+    fn word(self) -> &'static str {
+        match self {
+            When::Due => "due",
+            When::Start => "start",
+            When::Now => "now",
+        }
+    }
+
+    /// Anything else on the command line counts as the most patient one.
+    fn of(word: &str) -> Self {
+        [When::Start, When::Now].into_iter().find(|w| w.word() == word).unwrap_or(When::Due)
+    }
+}
 
 // ------------------------------------------------------------------ versions
 
@@ -126,11 +153,21 @@ impl Memory {
         })
     }
 
-    /// A day after an answer, or an hour after a question that got none. A time in the future means that the clock was
-    /// wrong, now or then.
-    fn due(&self, now: u64) -> bool {
+    /// Twelve hours after an answer, or an hour after a question that got none; at a start sooner. A time in the future
+    /// means that the clock was wrong, now or then.
+    fn due(&self, when: When, now: u64) -> bool {
         let ago = |t: u64| now.checked_sub(t).unwrap_or(u64::MAX);
-        ago(self.asked) >= HOUR && ago(self.answered) >= 24 * HOUR
+        match when {
+            When::Due => ago(self.asked) >= HOUR && ago(self.answered) >= 12 * HOUR,
+            When::Start => ago(self.asked) >= SOON,
+            When::Now => true,
+        }
+    }
+
+    /// The question never left this PC, perhaps because Wi-Fi was not ready yet: ten minutes until the next one, not an
+    /// hour.
+    fn not_connected(&mut self) {
+        self.asked = self.asked.saturating_sub(HOUR - SOON);
     }
 
     /// Questions have gone without an answer for a week, or from the start: a proxy, or somebody who would rather have
@@ -156,34 +193,64 @@ pub fn unanswered() -> bool {
 
 // ------------------------------------------------------------------ asking
 
+fn process(when: When) -> std::process::Command {
+    let mut c = std::process::Command::new(paths().installed_exe());
+    c.args(["--check", when.word()]).current_dir(&paths().install);
+    c
+}
+
 /// Start the process that asks, if the switch is on and it is time.
-pub fn ask_if_due() {
-    if wanted() && Memory::load().due(seconds()) {
-        if let Err(e) = setup::spawn(&paths().installed_exe(), "--check") {
+pub fn ask(when: When) {
+    if wanted() && Memory::load().due(when, seconds()) {
+        if let Err(e) = process(when).spawn() {
             log::note(&format!("could not look for a new version: {e}"));
         }
     }
+}
+
+/// Ask now, and wait for it. `false`: there was no answer.
+pub fn ask_now() -> bool {
+    process(When::Now).status().is_ok_and(|s| s.success())
 }
 
 fn wanted() -> bool {
     paths().is_installed() && Settings::load().wants_updates()
 }
 
-/// `--check`
-pub fn main() -> std::result::Result<(), String> {
-    let one = unsafe { CreateMutexW(None, true, w!("Local\\Deskslab.Update")) };
-    let another = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+/// One process at a time asks; this one keeps its turn until it ends.
+fn my_turn(wait: u32) -> bool {
+    unsafe {
+        let one = CreateMutexW(None, false, w!("Local\\Deskslab.Update"));
+        one.is_ok_and(|h| matches!(WaitForSingleObject(h, wait), WAIT_OBJECT_0 | WAIT_ABANDONED))
+    }
+}
+
+/// `--check`, with the word of a `When` behind it.
+pub fn main(word: &str) -> std::result::Result<(), String> {
+    let when = When::of(word);
+    let clicked = when == When::Now;
+    let begun = seconds();
+    if !my_turn(if clicked { 35_000 } else { 0 }) || !wanted() || setup::elevated() {
+        return if clicked { Err("did not look for a new version: not possible at the moment".into()) } else { Ok(()) };
+    }
     let mut m = Memory::load();
-    if one.is_err() || another || !wanted() || setup::elevated() || !m.due(seconds()) {
+    // while a click waited for its turn, somebody else may have got the answer
+    if !m.due(when, seconds()) || clicked && m.answered >= begun && m.answered <= seconds() {
         return Ok(());
     }
     // written down first: whatever happens next, the following question is an hour away
     m.asked = seconds();
     m.save().map_err(|e| format!("did not look for a new version, because that could not be noted: {e}"))?;
-    let question = || ask(HOST, INTERNET_DEFAULT_HTTPS_PORT, PATH, WINHTTP_FLAG_SECURE);
+    let question = || question(HOST, INTERNET_DEFAULT_HTTPS_PORT, PATH, WINHTTP_FLAG_SECURE);
     let answer = match within(Duration::from_secs(30), question).unwrap_or_else(|| Err(silence())) {
         Ok(a) => a,
-        Err(e) if offline(&e) => return Ok(()),
+        Err(e) if offline(&e) && !clicked => {
+            if e.code() != silence().code() {
+                m.not_connected();
+                let _ = m.save();
+            }
+            return Ok(());
+        }
         // 12175, for example: the certificate is not GitHub's
         Err(e) => {
             return Err(format!("GitHub could not be asked for the latest version (error {})", e.code().0 & 0xFFFF))
@@ -239,7 +306,7 @@ impl Drop for Handle {
 
 /// Ask for the headers of one page and return where it redirects to, without going there. `main` calls this with the
 /// fixed address above; the tests call it with servers that misbehave.
-fn ask(host: PCWSTR, port: u16, path: PCWSTR, flags: WINHTTP_OPEN_REQUEST_FLAGS) -> Result<Vec<u16>> {
+fn question(host: PCWSTR, port: u16, path: PCWSTR, flags: WINHTTP_OPEN_REQUEST_FLAGS) -> Result<Vec<u16>> {
     let odd = |what: &str| Error::new(windows::Win32::Foundation::E_UNEXPECTED, what);
     unsafe {
         // no proxy: the connection goes to the host above or nowhere

@@ -2,6 +2,23 @@
 
 Versions follow [semantic versioning](https://semver.org).
 
+## 1.2.0 - 2026-12-24
+
+- Keep it tidy, a new switch: new things on the desktop move into the Workspace by themselves once you have left them alone
+  for ten minutes. A new folder also waits for a name and something in it. What is there when you switch it on stays, and
+  so does what you put back. It is off until you choose it
+- Side bar: drag files and folders onto a folder to move them there
+- Side bar: This PC and the Recycle Bin, one click away
+- Side bar: Tidy the desktop does it at once, with Undo next to it
+- Side bar: the rows move closer together on a small screen, so that everything still fits
+- Code projects with a Conda environment, or with a program next to a folder such as `src`, are recognised
+- Update notice: Deskslab looks for a new version at each start and twice a day, not only once a day, and tries again
+  sooner when the PC was offline. Check for updates now, in the window, does it at once
+- Kinds of things you leave out of tidying are remembered
+- Removing Deskslab with "put my files back first" goes on when one file can't be put back
+- The side bar shows how busy the PC is: processor, graphics chip, memory and battery. A click on a number lists the
+  programs that use most of it, and a right-click opens Task Manager. It measures only while the bar is on the screen
+
 ## 1.1.0 - 2026-12-24
 
 - Security: a fake Windows library placed next to `Deskslab.exe`, for example in the Downloads folder, could be loaded

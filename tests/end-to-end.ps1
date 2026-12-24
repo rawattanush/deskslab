@@ -60,6 +60,17 @@ Add-Type -Namespace E2e -Name Win -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool SystemParametersInfoW(int a, int b, System.Text.StringBuilder s, int f);
 [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, int m, IntPtr w, IntPtr l);
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateFileW(string f, uint a, uint s, IntPtr p, uint d, uint g, IntPtr t);
+[DllImport("kernel32.dll")] static extern bool SetFileInformationByHandle(IntPtr h, int c, long[] i, int n);
+[DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+// made, read, written and renamed so many minutes ago
+public static bool Age(string file, int minutes) {
+    var h = CreateFileW(file, 0x100, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+    var t = System.DateTime.UtcNow.AddMinutes(-minutes).ToFileTimeUtc();
+    var ok = SetFileInformationByHandle(h, 0, new long[] { t, t, t, t, 0 }, 40);
+    CloseHandle(h);
+    return ok;
+}
 '@
 # [NullString]: a plain $null would arrive as an empty title and match nothing
 function Find([string] $Class) { [E2e.Win]::FindWindowW($Class, [NullString]::Value) }
@@ -142,6 +153,14 @@ $online = try { [Net.Sockets.TcpClient]::new('github.com', 443).Dispose(); $true
 if ($online) {
     Check 'switched on, it asks GitHub' ((Run $installed '--check') -eq 0)
     Check 'and keeps a version number' ([bool] ((Get-Content $answer) -match '^latest=\d+\.\d+\.\d+$'))
+    # half an hour ago, so that a question would show
+    $past = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - 1800
+    foreach ($case in @('', $false), @('start', $true), @('now', $true)) {
+        "asked=$past", "answered=$past" | Set-Content $answer
+        $code = Run $installed (@('--check') + @($case[0] | Where-Object { $_ }))
+        $asked = -not ((Get-Content $answer) -contains "asked=$past")
+        Check "half an hour later: --check $($case[0])" ($code -eq 0 -and $asked -eq $case[1])
+    }
 } else { Write-Host '  skipped: this PC is offline' }
 $kept | Set-Content $settings
 
@@ -167,6 +186,29 @@ Check 'a shortcut that was tidied away still works' (Test-Path "$desktop\Thesis\
 Check 'nothing is overwritten' ((Get-ChildItem "$workspace\02 Docs" -Filter 'notes*.txt').Count -eq 2)
 Check 'undo of the second tidy' ((Run $installed '--undo', '--quiet') -eq 0)
 Remove-Item "$desktop\notes.txt"
+
+Write-Host 'Keeping it tidy'
+function Tidied([string] $Path) { Until { $null = Run $installed '--auto'; Test-Path $Path } 5 }
+$list = "$data\stays.txt"
+Check 'it is off until somebody chooses' ((Get-Content $settings) -contains 'auto=0')
+[IO.File]::WriteAllText("$desktop\there before.txt", 'x'); $null = [E2e.Win]::Age("$desktop\there before.txt", 60)
+Check 'then nothing moves' ((Run $installed '--auto') -eq 0 -and (Test-Path "$desktop\there before.txt") -and -not (Test-Path $list))
+(Get-Content $settings) -replace '^auto=.*', 'auto=1' | Set-Content $settings
+Check 'switched on, it notes what stays' (Tidied $list)
+[IO.File]::WriteAllText("$desktop\new one.txt", 'x')
+New-Item -ItemType Directory -Force "$desktop\New folder", "$desktop\New trip" | Out-Null
+'New folder', 'New trip' | ForEach-Object { [IO.File]::WriteAllText("$desktop\$_\plan.txt", 'x') }
+$null = Run $installed '--auto'
+Check 'what is new waits' ((Test-Path "$desktop\new one.txt") -and (Test-Path "$desktop\New trip"))
+foreach ($f in 'new one.txt', 'New folder\plan.txt', 'New folder', 'New trip\plan.txt', 'New trip') { $null = [E2e.Win]::Age("$desktop\$f", 11) }
+Check 'after ten minutes it moves' ((Tidied "$workspace\02 Docs\new one.txt") -and (Test-Path "$workspace\05 Folders\New trip\plan.txt"))
+Check 'a folder without a name does not' (Test-Path "$desktop\New folder\plan.txt")
+Check 'what was there before does not' (Test-Path "$desktop\there before.txt")
+Check 'undo brings it back' ((Run $installed '--undo', '--quiet') -eq 0 -and (Test-Path "$desktop\new one.txt"))
+$null = [E2e.Win]::Age("$desktop\new one.txt", 60); $null = Run $installed '--auto'
+Check 'and it stays then' (Test-Path "$desktop\new one.txt")
+(Get-Content $settings) -replace '^auto=.*', 'auto=0' | Set-Content $settings
+'there before.txt', 'new one.txt', 'New folder', 'New trip' | ForEach-Object { Remove-Item -LiteralPath "$desktop\$_" -Recurse }
 
 Write-Host 'Updating over itself'
 (Get-Content $settings) -replace '^scene=.*', 'scene=stillwater' | Set-Content $settings

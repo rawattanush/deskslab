@@ -1,4 +1,5 @@
-//! The side bar: slides in at the left edge of the main screen. Folders, search, and the wallpaper picker.
+//! The side bar: slides in at the left edge of the main screen. How busy the PC is, folders, search, and the wallpaper
+//! picker.
 //!
 //! It is one see-through window that is only drawn while it is open. Hidden, it looks where the mouse is 25 times a
 //! second and does nothing else.
@@ -7,8 +8,9 @@ use crate::gfx::*;
 use crate::settings::Settings;
 use crate::shell::{self, Found};
 use crate::style::*;
+use crate::usage::{self, What};
 use crate::wall::picture;
-use crate::{log, paths::paths, setup, update};
+use crate::{auto, drop, log, paths::paths, setup, tidy, update};
 use std::cell::RefCell;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
@@ -16,7 +18,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use windows::core::*;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY};
+use windows::Win32::Graphics::Gdi::{
+    MonitorFromPoint, ScreenToClient, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::*;
@@ -32,6 +36,8 @@ const POLL_MS: u32 = 40;
 const WM_APPBAR: u32 = WM_APP + 2;
 /// A background thread has read the folders, or added a picture.
 const WM_READY: u32 = WM_APP + 3;
+/// There are new numbers about the PC.
+const WM_USAGE: u32 = WM_APP + 4;
 
 struct Folder {
     label: String,
@@ -57,11 +63,35 @@ struct Hit {
 enum Row {
     Head,
     Update,
+    /// How busy the PC is; below it, when one number is open, a line about it and the programs that use most.
+    Usage,
+    UsageNote,
+    Program(usize),
     Search,
     Folder(usize),
     Item(usize, usize),
     Hit(usize),
+    /// This PC and the Recycle Bin share a row.
+    Place(Place),
+    Tidy,
     Scenes,
+}
+
+/// Places that are not folders on a drive.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Place {
+    Pc,
+    Bin,
+}
+
+impl Place {
+    /// Its icon, its name, and what Explorer calls it.
+    fn about(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Place::Pc => ("\u{E977}", "THIS PC", "shell:MyComputerFolder"),
+            Place::Bin => ("\u{E74D}", "RECYCLE BIN", "shell:RecycleBinFolder"),
+        }
+    }
 }
 
 /// What the window procedure should do once the bar is no longer borrowed: these may show menus or dialogs.
@@ -72,11 +102,52 @@ enum Act {
     NoActivate,
     Open(PathBuf),
     Reveal(PathBuf),
+    Place(Place),
     Menu,
     PictureMenu(String),
     AddPicture,
     Update,
     Focus,
+    Tidy,
+    PutBack(PathBuf),
+    /// Into this folder, these things.
+    Move(PathBuf, Vec<PathBuf>),
+}
+
+/// What came of moving files, on the row for tidying.
+struct Moved {
+    text: String,
+    more: String,
+    /// The record that takes it back.
+    record: Option<PathBuf>,
+    at: Instant,
+}
+
+impl Moved {
+    /// How long it can be read, and taken back with one click.
+    const SECONDS: u64 = 20;
+
+    fn new(text: impl Into<String>, more: &str, record: Option<PathBuf>) -> Self {
+        Self { text: text.into(), more: more.to_uppercase(), record, at: Instant::now() }
+    }
+
+    fn of(result: std::io::Result<tidy::Report>, more: &str) -> Self {
+        match result {
+            Ok(r) if r.moved > 0 => {
+                let left = r.left.len();
+                let more = if left > 0 { format!("{left} could not move") } else { more.into() };
+                Self::new(format!("{} MOVED", r.moved), &more, r.record)
+            }
+            Ok(r) => match r.left.first() {
+                Some(s) => Self::new("NOT MOVED", &s.why, None),
+                None => Self::new("ALREADY TIDY", "nothing had to move", None),
+            },
+            Err(e) => {
+                log::note(&format!("nothing was moved: {e}"));
+                Self::new("NOT MOVED", "the log file says why", None)
+            }
+        }
+    }
 }
 
 /// Results from background threads.
@@ -84,6 +155,7 @@ enum Act {
 struct Inbox {
     folders: Option<(Vec<Folder>, usize)>,
     picture: Option<std::result::Result<String, String>>,
+    moved: Option<Moved>,
 }
 
 struct Fonts {
@@ -96,6 +168,9 @@ struct Fonts {
     sub: Font,
     icon: Font,
     icon_small: Font,
+    value: Font,
+    unit: Font,
+    value_right: Font,
 }
 
 struct Bar {
@@ -114,6 +189,8 @@ struct Bar {
     wide: Spring,
     slab_y: Spring,
     slab_h: Spring,
+    /// It is under one half of a row, not under a whole one.
+    slab_on: Option<Place>,
     slab_a: Ease,
     scroll: Ease,
     height: Ease,
@@ -148,6 +225,25 @@ struct Bar {
     /// There is a newer Deskslab, and when to see next whether it is time to ask.
     newer: Option<update::Version>,
     ask_at: Instant,
+    ask: update::When,
+    /// Looks every three seconds while the bar is hidden, so the first number is right at once.
+    meter: usage::Meter,
+    /// Measures while the bar is on the screen.
+    measuring: Option<usage::Watch>,
+    now: usage::Now,
+    /// The number whose programs are shown, those programs, and how many lines they have.
+    usage_open: Option<What>,
+    usage_hover: Option<What>,
+    programs: Vec<usage::App>,
+    program_rows: usize,
+    /// Files are being moved, and what came of it the last time.
+    busy: bool,
+    moved: Option<Moved>,
+    /// When to look for new things on the desktop, if that is switched on.
+    tidy_at: Instant,
+    /// What somebody is dragging over the bar, and since when it has been at the edge of the screen.
+    drag: Vec<PathBuf>,
+    drag_edge: Option<Instant>,
     pal_from: Pal,
     pal: Ease,
 }
@@ -223,6 +319,17 @@ fn scale() -> f32 {
     x.clamp(96, 480) as f32 / 96.0
 }
 
+/// How high a folder's row is when `rows` of them share what is left. On a small screen they move closer together, so
+/// that the closed bar still shows everything.
+fn row_height(left: f32, rows: usize, s: f32) -> f32 {
+    let (full, fit) = (42.0 * s, left / rows as f32);
+    if fit < full {
+        fit.floor().max(25.0 * s)
+    } else {
+        full
+    }
+}
+
 /// Has the mouse been pushed against the left edge of the main screen? With another screen on the left the pointer
 /// does not stop there, so the first few pixels count.
 fn at_edge(p: POINT, sh: i32, screen_on_left: bool) -> bool {
@@ -268,6 +375,9 @@ impl Bar {
             sub: head(11.0, 400, 4, Align::Left)?,
             icon: g.font(Face::Icons, 16.0 * s, 400, 5, Align::Center)?,
             icon_small: g.font(Face::Icons, 10.0 * s, 400, 5, Align::Center)?,
+            value: head(20.0, 700, 3, Align::Left)?,
+            unit: head(11.0, 600, 4, Align::Left)?,
+            value_right: head(14.0, 600, 3, Align::Right)?,
         };
         let now = Instant::now();
         let mut b = Self {
@@ -284,6 +394,7 @@ impl Bar {
             wide: Spring::new(0.0, 27.0, 0.74, 0.002),
             slab_y: Spring::new(0.0, 34.0, 0.62, 0.15),
             slab_h: Spring::new(0.0, 34.0, 0.85, 0.15),
+            slab_on: None,
             slab_a: Ease::new(0.0, 0.05, 0.004),
             scroll: Ease::new(0.0, 0.07, 0.3),
             height: Ease::new(0.0, 0.06, 0.3),
@@ -316,6 +427,19 @@ impl Bar {
             seen: [None; 4],
             newer: update::news(),
             ask_at: now + Duration::from_secs(60), // signing in is busy enough
+            ask: update::When::Start,
+            meter: usage::Meter::new(None),
+            measuring: None,
+            now: usage::Now::default(),
+            usage_open: None,
+            usage_hover: None,
+            programs: vec![],
+            program_rows: 0,
+            busy: false,
+            moved: None,
+            tidy_at: now + Duration::from_secs(120),
+            drag: vec![],
+            drag_edge: None,
             pal_from: colours(),
             pal: Ease::new(1.0, 0.22, 0.002),
         };
@@ -330,6 +454,9 @@ impl Bar {
         self.load();
         shell::build_index(self.index.clone(), self.workspace.clone());
         self.register(true);
+        if self.show.to == 1.0 {
+            self.measure();
+        }
         self.render(g);
         unsafe {
             SetTimer(self.hwnd, T_POLL, POLL_MS, None);
@@ -407,8 +534,35 @@ impl Bar {
             }
             None => {}
         }
+        if let Some(m) = new.moved {
+            (self.busy, self.moved) = (false, Some(m));
+            self.load();
+        }
         self.set_moving(true);
         self.render(g);
+    }
+
+    /// Move files in the background; `WM_READY` brings the result.
+    fn work(&mut self, f: impl FnOnce() -> Moved + Send + 'static) {
+        if std::mem::replace(&mut self.busy, true) {
+            return;
+        }
+        self.moved = None;
+        let (inbox, to) = (self.inbox.clone(), self.hwnd.0 as isize);
+        std::thread::spawn(move || {
+            let r = shell::com(f);
+            if let Ok(mut i) = inbox.lock() {
+                i.moved = Some(r);
+            }
+            let _ = unsafe { PostMessageW(HWND(to as _), WM_READY, WPARAM(0), LPARAM(0)) };
+        });
+        self.set_moving(true);
+    }
+
+    /// A place on the screen, as this window counts.
+    fn on_window(&self, mut p: POINT) -> (f32, f32) {
+        let _ = unsafe { ScreenToClient(self.hwnd, &mut p) };
+        (p.x as f32, p.y as f32)
     }
 
     fn stamps(&self) -> [Option<SystemTime>; 4] {
@@ -419,6 +573,9 @@ impl Bar {
 
     /// Something changed in the window, or a folder was added. Every three seconds this compares four dates.
     fn look_around(&mut self) {
+        if self.measuring.is_none() {
+            self.meter.read();
+        }
         let now = self.stamps();
         if now[0] != self.seen[0] || now[1] != self.seen[1] {
             let set = Settings::load();
@@ -443,7 +600,18 @@ impl Bar {
         }
         if Instant::now() >= self.ask_at && !shell::shell_fullscreen() {
             self.ask_at = Instant::now() + Duration::from_secs(600);
-            std::thread::spawn(update::ask_if_due); // starting a program can take a moment
+            let when = std::mem::replace(&mut self.ask, update::When::Due);
+            std::thread::spawn(move || update::ask(when)); // starting a program can take a moment
+        }
+        if Instant::now() >= self.tidy_at {
+            self.tidy_at = Instant::now() + Duration::from_secs(60);
+            if !self.busy && !shell::shell_fullscreen() && !shell::game_running() {
+                std::thread::spawn(auto::tidy_if_due);
+            }
+        }
+        if self.moved.as_ref().is_some_and(|m| m.at.elapsed().as_secs() >= Moved::SECONDS) {
+            self.moved = None;
+            self.set_moving(true);
         }
         self.seen = self.stamps();
     }
@@ -514,6 +682,88 @@ impl Bar {
         self.load_scenes();
     }
 
+    // ---- how busy the PC is
+
+    /// The bar comes on the screen: the first numbers now, then the helper sends new ones every second.
+    fn measure(&mut self) {
+        if self.measuring.is_some() {
+            return;
+        }
+        self.meter.read();
+        self.meter.now.no_gpu = self.now.no_gpu;
+        self.now = self.meter.now;
+        self.measuring = usage::Watch::start(self.hwnd, WM_USAGE, self.meter.clone());
+        if let Some(w) = &self.measuring {
+            w.list(self.usage_open);
+        }
+    }
+
+    fn stop_measuring(&mut self) {
+        self.measuring = None;
+        self.meter = usage::Meter::new(self.now.cpu);
+    }
+
+    fn open_usage(&mut self, what: Option<What>) {
+        self.usage_open = what;
+        self.programs.clear();
+        self.program_rows = match what {
+            None | Some(What::Battery) => 0,
+            Some(What::Gpu) => 1, // often only one program uses it
+            _ => usage::TOP,
+        };
+        if let Some(w) = &self.measuring {
+            w.list(what);
+        }
+    }
+
+    /// The numbers this PC has: many have no battery, some no graphics chip.
+    fn numbers(&self) -> Vec<What> {
+        let has = |w: &What| match w {
+            What::Gpu => !self.now.no_gpu,
+            What::Battery => self.now.battery.is_some(),
+            _ => true,
+        };
+        [What::Cpu, What::Gpu, What::Ram, What::Battery].into_iter().filter(has).collect()
+    }
+
+    /// Where they stand in the open bar, one slab each, on whole pixels.
+    fn number_rects(&self, r: Rect) -> Vec<(What, Rect)> {
+        let (s, v) = (self.s, self.numbers());
+        let (x0, x1) = (self.panel.left + self.narrow() - 13.0 * s, self.panel.right - 11.0 * s);
+        let at = |i: usize| (x0 + (x1 - x0) * i as f32 / v.len() as f32).round();
+        let (top, bottom) = ((r.top + 3.0 * s).round(), (r.bottom - 3.0 * s).round());
+        v.iter().enumerate().map(|(i, &what)| (what, rect(at(i), top, at(i + 1), bottom))).collect()
+    }
+
+    fn new_numbers(&mut self, g: &Gfx) {
+        let Some(new) = self.measuring.as_ref().map(|w| w.look()) else { return };
+        let note = |n: &usage::Now| n.battery.map(|b| b.note());
+        let seen = |n: &usage::Now| {
+            let battery = n.battery.map(|b| (b.percent, b.plugged));
+            (n.cpu.map(f32::round), n.gpu.map(f32::round), n.no_gpu, n.ram.round(), battery)
+        };
+        let mut changed = seen(&new.now) != seen(&self.now)
+            || match self.usage_open {
+                Some(What::Ram) => true,
+                Some(What::Battery) => note(&new.now) != note(&self.now),
+                _ => false,
+            };
+        self.now = new.now;
+        if let Some((_, list)) = new.list.filter(|l| Some(l.0) == self.usage_open) {
+            // it never gets shorter while it is open: the rows below would jump about
+            self.program_rows = self.program_rows.max(list.len());
+            changed |= list != self.programs;
+            self.programs = list;
+        }
+        if self.usage_open.is_some_and(|w| !self.numbers().contains(&w)) {
+            self.open_usage(None);
+            changed = true;
+        }
+        if changed && !self.moving {
+            self.render(g); // otherwise the next frame shows it anyway
+        }
+    }
+
     // ---- showing and hiding
 
     fn set_moving(&mut self, on: bool) {
@@ -552,12 +802,14 @@ impl Bar {
         if self.loaded_at.elapsed().as_secs() > 5 {
             self.load(); // so the numbers of files are right
         }
+        self.measure();
         self.set_moving(true);
     }
 
     fn hide(&mut self) {
         if !self.pinned {
             self.show.to = 0.0;
+            self.stop_measuring();
         }
         self.wide.to = 0.0;
         self.slab_a.to = 0.0;
@@ -574,8 +826,23 @@ impl Bar {
             self.look_around();
         }
         let p = shell::cursor();
-        if self.show.to == 0.0 {
+        let hidden = self.show.to == 0.0;
+        // somebody may be dragging something here
+        let near = (0..(90.0 * self.s) as i32).contains(&p.x) && (0..self.sh as i32).contains(&p.y);
+        let wait = hidden && near && shell::mouse_down() && !shell::shell_fullscreen() && !shell::game_running();
+        drop::edge(wait.then_some((2, self.sh as i32)));
+        if hidden {
             let left = || unsafe { !MonitorFromPoint(POINT { x: -1, y: p.y }, MONITOR_DEFAULTTONULL).is_invalid() };
+            if let Some(since) = self.drag_edge {
+                // on the way to another screen it has to be on purpose
+                let ms = if left() { 400 } else { 120 };
+                if since.elapsed().as_millis() >= ms {
+                    self.drag_edge = None;
+                    self.wide.to = 1.0;
+                    self.reveal();
+                }
+                return;
+            }
             let edge = (0..4).contains(&p.x) && at_edge(p, self.sh as i32, left());
             if edge && !shell::mouse_down() && !shell::game_running() {
                 self.dwell += POLL_MS;
@@ -592,6 +859,15 @@ impl Bar {
         let (x, y, pad) = (p.x as f32, p.y as f32, 30.0 * self.s);
         let level = y >= self.panel.top - pad && y <= self.panel.bottom + pad;
         let near = x >= 0.0 && (x <= 1.0 || x <= self.panel.right + pad && level);
+        if !self.drag.is_empty() && level {
+            // there is no wheel while dragging
+            let room = 34.0 * self.s;
+            let by = if y < self.panel.top + room { -1.0 } else { (y > self.panel.bottom - room) as i32 as f32 };
+            if by != 0.0 {
+                self.scroll.to += by * 12.0 * self.s;
+                self.set_moving(true);
+            }
+        }
         if near || self.typing {
             self.away = 0;
             return;
@@ -619,6 +895,17 @@ impl Bar {
             busy |= self.pal.step(dt);
             set_colours(mix(&self.pal_from, &self.scenes[self.scene].pal, self.pal.v));
         }
+        if let Some(w) = &self.measuring {
+            w.slow(self.wide.to == 0.0);
+        }
+        // an open list closes when nobody sees it close
+        let unseen = if self.pinned { self.wide.v < 0.35 } else { self.show.to == 0.0 && self.show.v < 0.004 };
+        if self.usage_open.is_some() && self.wide.to == 0.0 && unseen {
+            self.open_usage(None);
+            if !self.pinned {
+                self.height.snap(0.0); // the right height at once next time
+            }
+        }
         // stop first: drawing may find out that something has to move after all
         if !busy {
             self.set_moving(false);
@@ -642,6 +929,23 @@ impl Bar {
 
     fn narrow(&self) -> f32 {
         60.0 * self.s
+    }
+
+    /// The rows above the folders, with their heights.
+    fn top_rows(&self, expanded: bool) -> Vec<(Row, f32)> {
+        let mut v = vec![(Row::Head, 62.0)];
+        if self.newer.is_some() {
+            v.push((Row::Update, 42.0));
+        }
+        v.push((Row::Usage, 56.0));
+        if expanded {
+            if matches!(self.usage_open, Some(What::Ram | What::Battery)) {
+                v.push((Row::UsageNote, 26.0));
+            }
+            v.extend((0..self.program_rows).map(|k| (Row::Program(k), 28.0)));
+        }
+        v.push((Row::Search, 46.0));
+        v.into_iter().map(|(row, h)| (row, h * self.s)).collect()
     }
 
     /// The wallpaper tiles, four to a line; the last one is "+".
@@ -668,13 +972,19 @@ impl Bar {
         let expanded = w > 0.35;
         let searching = expanded && !self.query.is_empty();
 
-        let mut list = vec![(Row::Head, 62.0 * s)];
-        let update_h = if self.newer.is_some() { 42.0 * s } else { 0.0 };
-        if self.newer.is_some() {
-            list.push((Row::Update, update_h));
-        }
-        list.push((Row::Search, 46.0 * s));
-        let folders_h = 42.0 * s;
+        let div = 28.0 * s;
+        let has_div = !searching && (1..self.folders.len()).contains(&self.in_workspace);
+        let dividers = if searching { 0.0 } else { div } + if has_div { div } else { 0.0 };
+        let pad = 4.0 * s;
+        let extra = pad + 12.0 * s + dividers;
+        let work = shell::work_area();
+        let (highest, bottom) = (work.top as f32 + 10.0 * s, work.bottom as f32 - 14.0 * s);
+        // the closed bar: these rows, and all others together
+        let rows = self.folders.len() + 2;
+        let others = self.top_rows(false).iter().map(|r| r.1).sum::<f32>() + 66.0 * s + extra;
+        let folders_h = row_height(bottom - highest - others, rows, s);
+
+        let mut list = self.top_rows(expanded);
         if searching {
             list.extend((0..self.hits.len()).map(|k| (Row::Hit(k), 46.0 * s)));
         } else {
@@ -684,19 +994,14 @@ impl Bar {
                     list.extend((0..f.inside.len()).map(|k| (Row::Item(i, k), 30.0 * s)));
                 }
             }
+            list.push((Row::Place(Place::Pc), folders_h));
+            list.push((Row::Tidy, folders_h));
             let lines = if expanded { self.scenes.len() / 4 } else { 0 };
             list.push((Row::Scenes, (66.0 + 39.0 * lines as f32) * s));
         }
-        let div = 28.0 * s;
-        let has_div = !searching && (1..self.folders.len()).contains(&self.in_workspace);
-        let dividers = if searching { 0.0 } else { div } + if has_div { div } else { 0.0 };
-        let pad = 4.0 * s;
-        let extra = pad + 12.0 * s + dividers;
         self.content_h = list.iter().map(|r| r.1).sum::<f32>() + extra;
-        let work = shell::work_area();
-        let bottom = work.bottom as f32 - 14.0 * s;
-        let closed_h = (62.0 + 46.0 + 66.0) * s + update_h + self.folders.len() as f32 * folders_h + extra;
-        let top = ((bottom + work.top as f32 - closed_h) / 2.0).max(work.top as f32 + 10.0 * s);
+        let closed_h = others + rows as f32 * folders_h;
+        let top = ((bottom + work.top as f32 - closed_h) / 2.0).max(highest);
         let h = self.content_h.min(bottom - top).max(80.0 * s);
         if self.height.v == 0.0 {
             self.height.snap(h);
@@ -739,7 +1044,11 @@ impl Bar {
                 let on_open = matches!(self.hover, Some(Row::Folder(i)) if self.folders.get(i).is_some_and(|f| f.open));
                 let d = if on_open && a > 0.0 { 4.0 * s } else { 0.0 };
                 let (y0, y1) = (self.slab_y.v + 3.0 * s, self.slab_y.v + self.slab_h.v - 3.0 * s);
-                let r = offset(rect(p.left + 9.0 * s, y0, p.right - 11.0 * s, y1), d);
+                let (x0, x1) = match self.slab_on {
+                    Some(place) => self.half(place),
+                    None => (p.left + 9.0 * s, p.right - 11.0 * s),
+                };
+                let r = offset(rect(x0, y0, x1, y1), d);
                 self.surf.fill_poly(&slab(r, 7.0 * s), paper(self.slab_a.v));
             }
             self.rows.clear();
@@ -755,8 +1064,19 @@ impl Bar {
                 }
                 let r = rect(p.left + 6.0 * s, y, p.right - 6.0 * s, y + row_h);
                 if r.bottom >= p.top && r.top <= p.bottom {
-                    self.draw_row(g, &row, r, a);
-                    self.rows.push((r, row));
+                    if let Row::Place(_) = row {
+                        for place in [Place::Pc, Place::Bin] {
+                            let (x0, x1) = self.half(place);
+                            if x1 > x0 {
+                                let r = rect(x0, r.top, x1, r.bottom);
+                                self.draw_row(g, &Row::Place(place), r, a);
+                                self.rows.push((r, Row::Place(place)));
+                            }
+                        }
+                    } else {
+                        self.draw_row(g, &row, r, a);
+                        self.rows.push((r, row));
+                    }
                 }
                 y += row_h;
             }
@@ -783,6 +1103,17 @@ impl Bar {
             let r = rect(x, y, x + 120.0 * s, y + h);
             let w = self.surf.text(g, label, &self.font.tag, r, paper(0.4 * a), 2.0 * s);
             self.surf.line(x + w + 8.0 * s, cy, p.right - 16.0 * s, cy, paper(0.12 * a), 1.0);
+        }
+    }
+
+    /// Where in their row This PC and the Recycle Bin begin and end. On the narrow bar there is only the first.
+    fn half(&self, place: Place) -> (f32, f32) {
+        let (s, p) = (self.s, self.panel);
+        let (left, right) = (p.left + 9.0 * s, p.right - 11.0 * s);
+        let middle = (p.left + 132.0 * s).min(right);
+        match place {
+            Place::Pc => (left, middle),
+            Place::Bin => (middle, right),
         }
     }
 
@@ -824,6 +1155,33 @@ impl Bar {
                     let c = if hovered { ink(0.62 * a) } else { paper(0.5 * a) };
                     self.surf.text(g, &version, &f.tag_right, rect(rx - 90.0 * s, r.top, rx - 4.0 * s, r.bottom), c, s);
                 }
+            }
+            Row::Usage => self.draw_usage(g, r, a, ix),
+            Row::UsageNote => {
+                self.surf.fill(self.stem(ix, r), accent(a));
+                let gb = |bytes: u64| bytes as f64 / 1_073_741_824.0;
+                let text = match (self.usage_open, self.now.battery) {
+                    (Some(What::Battery), Some(b)) => b.note(),
+                    _ => format!("{:.1} OF {:.1} GB IN USE", gb(self.now.used), gb(self.now.total)),
+                };
+                let at = rect(lx + 2.0 * s, r.top + 2.0 * s, rx, r.bottom);
+                self.surf.text(g, &text, &f.tag, at, paper(0.55 * a), 1.5 * s);
+            }
+            Row::Program(k) => {
+                let stem = self.stem(ix, r);
+                self.surf.fill(stem, accent(a));
+                let Some(app) = self.programs.get(*k) else { return };
+                let y = cy.round();
+                self.surf.fill(rect(stem.right, y, (ix + 10.0 * s).round(), y + 1.0), paper(0.25 * a));
+                let value = match self.usage_open {
+                    Some(What::Ram) if app.value >= 1_073_741_824.0 => format!("{:.1} GB", app.value / 1_073_741_824.0),
+                    Some(What::Ram) => format!("{:.0} MB", app.value / 1_048_576.0),
+                    _ => format!("{:.1} %", app.value),
+                };
+                let (name, at) = (rect(lx + 2.0 * s, r.top, rx - 62.0 * s, r.bottom), rx - 3.0 * s);
+                self.surf.text(g, &app.name, &f.small, name, paper(0.8 * a), 0.0);
+                let c = paper(0.95 * a);
+                self.surf.text(g, &value, &f.value_right, rect(at - 57.0 * s, r.top, at, r.bottom), c, 0.0);
             }
             Row::Search => {
                 let field = rect(p.left + 10.0 * s, cy - 16.0 * s, p.right - 14.0 * s, cy + 16.0 * s);
@@ -905,7 +1263,138 @@ impl Bar {
                 self.surf.text(g, &e.name, &f.small, rect(lx, r.top + 5.0 * s, rx, cy + 2.0 * s), c(0.92), 0.0);
                 self.surf.text(g, &e.place, &f.sub, rect(lx, cy, rx, r.bottom - 5.0 * s), c(0.4), 0.0);
             }
+            Row::Place(place) => {
+                let (glyph, name, _) = place.about();
+                let (c, dim) = if hovered { (ink(1.0), ink(1.0)) } else { (paper(0.86), paper(0.5)) };
+                if *place == Place::Pc {
+                    self.surf.text(g, glyph, &f.icon, icon, dim, 0.0);
+                    self.surf.text(g, name, &f.label, rect(lx, r.top, r.right, r.bottom), fade(c, a), 0.6 * s);
+                } else {
+                    let icon = rect(r.left + 11.0 * s, icon.top, r.left + 39.0 * s, icon.bottom);
+                    self.surf.text(g, glyph, &f.icon, icon, fade(dim, a), 0.0);
+                    let name_at = rect(r.left + 47.0 * s, r.top, r.right, r.bottom);
+                    self.surf.text(g, name, &f.label, name_at, fade(c, a), 0.6 * s);
+                }
+            }
+            Row::Tidy => {
+                let (c, dim) = if hovered { (ink(1.0), ink(0.62)) } else { (paper(0.86), paper(0.5)) };
+                let mark = if self.busy { accent(1.0) } else { dim };
+                self.surf.text(g, "\u{EA99}", &f.icon, icon, mark, 0.0);
+                if a <= 0.0 {
+                    return;
+                }
+                let undo = self.moved.as_ref().is_some_and(|m| m.record.is_some());
+                let line =
+                    |y0: f32, y1: f32| rect(lx, cy + y0 * s, rx - if undo { 52.0 * s } else { 0.0 }, cy + y1 * s);
+                match &self.moved {
+                    Some(m) if !self.busy => {
+                        self.surf.text(g, &m.text, &f.label, line(-18.0, 4.0), fade(c, a), 0.6 * s);
+                        self.surf.text(g, &m.more, &f.sub, line(2.0, 17.0), fade(dim, a), 0.4 * s);
+                    }
+                    _ => {
+                        let text = if self.busy { "MOVING..." } else { "TIDY THE DESKTOP" };
+                        self.surf.text(g, text, &f.label, line(-21.0, 21.0), fade(c, a), 0.6 * s);
+                    }
+                }
+                if undo {
+                    let b = rect(rx - 50.0 * s, cy - 11.0 * s, rx, cy + 11.0 * s);
+                    if hovered && self.hover_button {
+                        self.surf.fill(b, ink(a));
+                    }
+                    let c = if hovered && self.hover_button {
+                        paper(a)
+                    } else {
+                        fade(if hovered { ink(1.0) } else { accent(1.0) }, a)
+                    };
+                    self.surf.text(
+                        g,
+                        "UNDO",
+                        &f.tag_right,
+                        rect(b.left, b.top, b.right - 8.0 * s, b.bottom),
+                        c,
+                        1.4 * s,
+                    );
+                }
+            }
             Row::Scenes => self.draw_scenes(g, r, a, ix, rx),
+        }
+    }
+
+    /// The coloured line that ties an open list to its number, on whole pixels.
+    fn stem(&self, ix: f32, r: Rect) -> Rect {
+        let x = (ix - self.s).round();
+        rect(x, r.top.round(), x + (2.0 * self.s).round(), r.bottom.round())
+    }
+
+    /// Bars and slabs stand on whole pixels, so that their edges stay hard.
+    fn draw_usage(&self, g: &Gfx, r: Rect, a: f32, ix: f32) {
+        let (s, now) = (self.s, self.now);
+        let cy = (r.top + r.bottom) / 2.0;
+        let value = |w: What| match w {
+            What::Cpu => now.cpu,
+            What::Gpu => now.gpu,
+            What::Ram => Some(now.ram),
+            What::Battery => now.battery.map(|b| b.percent as f32),
+        };
+        let plugged = now.battery.is_some_and(|b| b.plugged);
+        let tight = |w: What| match w {
+            What::Battery => !plugged && value(w).is_some_and(|v| v <= 20.0),
+            _ => value(w).is_some_and(|v| v >= 90.0),
+        };
+        let cells = self.number_rects(r);
+        if a < 1.0 {
+            // the narrow bar: the same numbers as short lines, one under the other
+            let (w, h, step) = ((26.0 * s).round(), (3.0 * s).round(), (9.0 * s).round());
+            let x = (ix - w / 2.0).round();
+            let mut y = (cy - ((cells.len() - 1) as f32 * step + h) / 2.0).round();
+            for &(what, _) in &cells {
+                let part = (w * value(what).unwrap_or(0.0) / 100.0).round();
+                self.surf.fill(rect(x, y, x + w, y + h), paper(0.16 * (1.0 - a)));
+                let c = if tight(what) { paper(1.0 - a) } else { accent(1.0 - a) };
+                self.surf.fill(rect(x, y, x + part, y + h), c);
+                y += step;
+            }
+        }
+        if a <= 0.0 {
+            return;
+        }
+        let f = &self.font;
+        let icon = rect(ix - 14.0 * s, cy - 12.0 * s, ix + 14.0 * s, cy + 12.0 * s);
+        self.surf.text(g, "\u{E9D9}", &f.icon, icon, paper(0.7 * a), 0.0);
+        for (what, c) in cells {
+            let open = self.usage_open == Some(what);
+            let lit = open || self.usage_hover == Some(what) && self.hover == Some(Row::Usage);
+            if lit {
+                self.surf.fill_poly(&slab(c, 5.0 * s), if open { accent(a) } else { paper(a) });
+            }
+            let dim = if lit { ink(0.62 * a) } else { paper(0.5 * a) };
+            let strong = if lit { ink(a) } else { accent(a) };
+            let (x, end) = ((c.left + 10.0 * s).round(), (c.right - 10.0 * s).round());
+            let label = match what {
+                What::Cpu => "CPU",
+                What::Gpu => "GPU",
+                What::Ram => "RAM",
+                What::Battery => "BAT",
+            };
+            let line = rect(x, c.top + 5.0 * s, x + 48.0 * s, c.top + 17.0 * s);
+            let tag = self.surf.text(g, label, &f.tag, line, dim, 1.5 * s);
+            if what == What::Battery && plugged {
+                let (x, y) = ((x + tag + 2.0 * s).round(), (c.top + 6.0 * s).round());
+                let bolt = [(4.6, 0.0), (0.0, 5.6), (2.9, 5.6), (1.6, 10.0), (6.6, 4.0), (3.6, 4.0)];
+                self.surf.fill_poly(&bolt.map(|(a, b)| (x + a * s, y + b * s)), strong);
+            }
+            let text = value(what).map_or("\u{2013}".into(), |v| format!("{v:.0}"));
+            let line = rect(x, c.top + 17.0 * s, x + 48.0 * s, c.top + 38.0 * s);
+            let colour = if lit || tight(what) { strong } else { paper(0.95 * a) };
+            let wide = self.surf.text(g, &text, &f.value, line, colour, 0.0);
+            if value(what).is_some() {
+                let x = x + wide + 1.5 * s;
+                self.surf.text(g, "%", &f.unit, rect(x, line.top + 5.0 * s, x + 20.0 * s, line.bottom), dim, 0.0);
+            }
+            let (y, h) = ((c.bottom - 8.0 * s).round(), (2.0 * s).round().max(2.0));
+            let part = ((end - x) * value(what).unwrap_or(0.0) / 100.0).round();
+            self.surf.fill(rect(x, y, end, y + h), if lit { ink(0.22 * a) } else { paper(0.16 * a) });
+            self.surf.fill(rect(x, y, x + part, y + h), strong);
         }
     }
 
@@ -984,6 +1473,26 @@ impl Bar {
         self.wide.v > 0.5 && x > right - 46.0 * self.s && x < right - 22.0 * self.s
     }
 
+    /// Is `x` on "undo", after files have been moved?
+    fn on_undo(&self, x: f32) -> bool {
+        let right = self.panel.right - 14.0 * self.s;
+        self.wide.v > 0.5 && x > right - 52.0 * self.s && self.moved.as_ref().is_some_and(|m| m.record.is_some())
+    }
+
+    /// The folder something would go into if it was dropped here, unless none of it can.
+    fn drop_place(&self, x: f32, y: f32) -> Option<PathBuf> {
+        let dir = match self.row_at(x, y)?.1 {
+            Row::Folder(i) => self.folders.get(i)?.path.clone(),
+            Row::Item(i, k) => {
+                let f = self.folders.get(i)?;
+                f.inside.get(k).filter(|x| x.2).map_or(&f.path, |x| &x.1).clone()
+            }
+            _ => return None,
+        };
+        let fits = !self.busy && self.drag.iter().any(|t| tidy::misfit(t, &dir).is_none());
+        fits.then_some(dir)
+    }
+
     fn hit_path(&self, k: usize) -> Option<PathBuf> {
         self.hits.get(k).map(|h| h.path.clone())
     }
@@ -995,7 +1504,13 @@ impl Bar {
 
     fn click(&mut self, g: &Gfx, row: &Row, x: f32) -> Act {
         match row {
-            Row::Head => {}
+            Row::Head | Row::UsageNote | Row::Program(_) => {}
+            Row::Usage => {
+                self.wide.to = 1.0;
+                if let Some(w) = self.usage_hover {
+                    self.open_usage((self.usage_open != Some(w)).then_some(w)); // a second click closes it
+                }
+            }
             Row::Update => {
                 self.hide();
                 return Act::Update;
@@ -1011,6 +1526,21 @@ impl Bar {
                 None => {}
             },
             Row::Scenes => self.wide.to = 1.0,
+            // on the narrow bar a click could be meant for something else
+            Row::Place(_) if self.wide.v <= 0.5 => self.wide.to = 1.0,
+            Row::Place(place) => {
+                self.hide();
+                return Act::Place(*place);
+            }
+            // the second half of a double-click must not tidy again what the first has just put back, or the reverse
+            Row::Tidy if self.busy || self.moved.as_ref().is_some_and(|m| m.at.elapsed().as_millis() < 900) => {}
+            Row::Tidy if self.on_undo(x) => {
+                if let Some(record) = self.moved.take().and_then(|m| m.record) {
+                    return Act::PutBack(record);
+                }
+            }
+            Row::Tidy if self.wide.v > 0.5 => return Act::Tidy, // as above, not on the narrow bar
+            Row::Tidy => self.wide.to = 1.0,
             Row::Search => {
                 self.typing = true;
                 self.wide.to = 1.0;
@@ -1060,18 +1590,24 @@ impl Bar {
                 Some(s) => Act::PictureMenu(s.key.clone()),
                 None => Act::Menu,
             },
-            Row::Search | Row::Head | Row::Update => Act::Menu,
+            Row::Usage | Row::UsageNote | Row::Program(_) => self.go(Some(usage::task_manager()), Act::Open),
+            Row::Place(place) => {
+                self.hide();
+                Act::Place(*place)
+            }
+            Row::Search | Row::Head | Row::Update | Row::Tidy => Act::Menu,
         }
     }
 
     fn set_hover(&mut self, h: Option<(Rect, Row)>) {
         self.slab_a.to = 0.0;
         self.hover = h.map(|(r, row)| {
-            if !matches!(row, Row::Head | Row::Search | Row::Scenes) {
+            if !matches!(row, Row::Head | Row::Usage | Row::UsageNote | Row::Program(_) | Row::Search | Row::Scenes) {
                 if self.slab_a.v < 0.05 {
                     self.slab_y.snap(r.top); // appear in place, then jump from row to row
                     self.slab_h.snap(r.bottom - r.top);
                 }
+                self.slab_on = if let Row::Place(place) = row { Some(place) } else { None };
                 self.slab_y.to = r.top;
                 self.slab_h.to = r.bottom - r.top;
                 self.slab_a.to = 1.0;
@@ -1079,6 +1615,17 @@ impl Bar {
             row
         });
         self.set_moving(true);
+    }
+
+    /// The mouse is on one of the numbers, or no longer. The helper gets ready for a click.
+    fn point_at(&mut self, number: Option<What>) {
+        if number != self.usage_hover {
+            self.usage_hover = number;
+            if let Some(w) = &self.measuring {
+                w.near(number.is_some());
+            }
+            self.set_moving(true);
+        }
     }
 
     fn mouse_move(&mut self, x: f32, y: f32) {
@@ -1091,6 +1638,11 @@ impl Bar {
             };
             self.tracking = unsafe { TrackMouseEvent(&mut t) }.is_ok();
         }
+        self.pass_over(x, y);
+    }
+
+    /// The mouse is here, with or without something it drags.
+    fn pass_over(&mut self, x: f32, y: f32) {
         if inside(&self.panel, x, y) && self.wide.to != 1.0 {
             self.wide.to = 1.0;
             self.set_moving(true);
@@ -1104,10 +1656,27 @@ impl Bar {
             self.scene_hover = tile;
             self.set_moving(true);
         }
-        let button = self.on_button(x);
+        let number = match &h {
+            Some((r, Row::Usage)) if self.wide.v > 0.5 => {
+                self.number_rects(*r).iter().find(|(_, c)| x >= c.left && x < c.right).map(|c| c.0)
+            }
+            _ => None,
+        };
+        self.point_at(number);
+        let button = if matches!(h, Some((_, Row::Tidy))) { self.on_undo(x) } else { self.on_button(x) };
         if h.as_ref().map(|v| &v.1) != self.hover.as_ref() || button != self.hover_button {
             self.hover_button = button;
             self.set_hover(h);
+        }
+    }
+
+    /// The mouse has left the bar.
+    fn leave(&mut self) {
+        self.scene_hover = None;
+        self.point_at(None);
+        self.set_hover(None);
+        if !self.typing {
+            self.wide.to = 0.0;
         }
     }
 
@@ -1141,8 +1710,8 @@ impl Bar {
             _ => return Act::None,
         }
         // keep the chosen line in view
-        let head = if self.newer.is_some() { 154.0 } else { 112.0 };
-        let y = (head + 46.0 * self.pick as f32) * self.s;
+        let above: f32 = self.top_rows(true).iter().map(|r| r.1).sum();
+        let y = above + (4.0 + 46.0 * self.pick as f32) * self.s;
         let room = self.panel.bottom - self.panel.top;
         self.scroll.to = self.scroll.to.clamp((y + 60.0 * self.s - room).max(0.0), y.max(0.0));
         self.set_moving(true);
@@ -1157,14 +1726,11 @@ impl Bar {
             WM_TIMER if wp.0 == T_ANIM => self.animate(g),
             WM_TIMER if wp.0 == T_POLL => self.poll(),
             WM_READY => self.ready(g),
+            WM_USAGE => self.new_numbers(g),
             WM_MOUSEMOVE => self.mouse_move(x, y),
             WM_MOUSELEAVE => {
                 self.tracking = false;
-                self.scene_hover = None;
-                self.set_hover(None);
-                if !self.typing {
-                    self.wide.to = 0.0;
-                }
+                self.leave();
             }
             WM_MOUSEWHEEL => {
                 self.scroll.to -= (wp.0 >> 16) as i16 as f32 / 120.0 * 105.0 * self.s;
@@ -1257,14 +1823,90 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
     }
 }
 
+/// Somebody drags these over the bar, or (`at_edge`) to where it is hidden. Can they be dropped here?
+pub fn drag_enter(things: Vec<PathBuf>, at_edge: bool, p: POINT) -> bool {
+    with(|a| {
+        a.bar.drag = things;
+        a.bar.drag_edge = at_edge.then(Instant::now);
+    });
+    drag_over(p)
+}
+
+pub fn drag_over(p: POINT) -> bool {
+    let over = |a: &mut App| {
+        if a.bar.show.to == 0.0 {
+            return false;
+        }
+        let (x, y) = a.bar.on_window(p);
+        a.bar.pass_over(x, y);
+        a.bar.drop_place(x, y).is_some()
+    };
+    with(over).unwrap_or(false)
+}
+
+pub fn drag_leave() {
+    with(|a| {
+        a.bar.drag.clear();
+        a.bar.drag_edge = None;
+        a.bar.leave();
+    });
+}
+
+/// The mouse button was let go; `at` when it was over a folder that can take what is being dragged.
+pub fn dropped(h: HWND, at: Option<POINT>) {
+    let act = with(|a| {
+        let place = at.map(|p| a.bar.on_window(p)).and_then(|(x, y)| a.bar.drop_place(x, y));
+        a.bar.drag_edge = None;
+        let things = std::mem::take(&mut a.bar.drag);
+        a.bar.set_moving(true);
+        place.map_or(Act::None, |dir| Act::Move(dir, things))
+    });
+    run(h, act.unwrap_or_default());
+}
+
+/// Tidy the desktop as "Tidy the desktop" in the window does.
+fn tidy_all() -> Moved {
+    let set = Settings::load();
+    let around = tidy::Around::here(&set.workspace);
+    let plan = tidy::scan(&paths().desktop, &around);
+    Moved::of(
+        plan.and_then(|p| setup::tidy_now(&p, &set.kinds(), &set.workspace, &mut |_, _| {})),
+        "into the Workspace",
+    )
+}
+
+fn put_back(record: &Path) -> Moved {
+    match setup::put_back_one(record) {
+        Ok(r) if r.moved > 0 && r.left.is_empty() => Moved::new("PUT BACK", "everything is where it was", None),
+        Ok(r) if r.moved == 0 && r.left.is_empty() => Moved::new("NOT THERE", "somebody has moved it since", None),
+        Ok(r) => {
+            let more = r.left.first().map_or("", |s| &s.why);
+            Moved::new(format!("{} PUT BACK, {} NOT", r.moved, r.left.len()), more, None)
+        }
+        Err(e) => Moved::of(Err(e), ""),
+    }
+}
+
 fn run(h: HWND, act: Act) {
     match act {
         Act::None | Act::NoActivate => {}
         Act::Open(p) => shell::open(&p),
         Act::Reveal(p) => shell::reveal(&p),
+        Act::Place(place) => shell::open_place(place.about().2),
         Act::Focus => shell::bring_to_front(h),
         Act::Update => shell::browse(update::PAGE),
         Act::Menu => menu(h),
+        Act::Tidy => {
+            with(|a| a.bar.work(tidy_all));
+        }
+        Act::PutBack(record) => {
+            with(|a| a.bar.work(move || put_back(&record)));
+        }
+        Act::Move(dir, things) => {
+            let name = dir.file_name().map(|n| split_number(&n.to_string_lossy()).1).unwrap_or_default();
+            let go = move || Moved::of(setup::drop_into(&dir, &things), &format!("into {name}"));
+            with(|a| a.bar.work(go));
+        }
         Act::PictureMenu(key) => {
             if popup(h, &[(1, "Remove from Deskslab (keeps your picture)", false)]) == 1 {
                 with(|a| a.bar.remove_picture(&key));
@@ -1346,27 +1988,63 @@ pub fn main() -> Result<()> {
             *a.borrow_mut() = Some(App { g, bar, taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")) })
         });
         with(|a| a.bar.start(&a.g));
+        if let Err(e) = drop::start(h) {
+            log::note(&format!("nothing can be dropped on the side bar: {}", e.message()));
+        }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        drop::stop(h);
         with(|a| a.bar.register(false));
         APP.with(|a| *a.borrow_mut() = None);
         Ok(())
     }
 }
 
-/// `--shot bar`: the open bar, drawn without a window. `open` is the folder to unfold, `query` a search to type.
-pub fn shot(open: Option<usize>, query: &str) -> Result<crate::wall::image::Img> {
+/// `--shot bar`: the open bar, drawn without a window. `open` is what to unfold: a folder by its place, or a number by
+/// its name; `query` is a search to type. The numbers and programs are made up, so that no picture shows a real PC's.
+pub fn shot(open: &str, query: &str) -> Result<crate::wall::image::Img> {
     let g = Gfx::new()?;
     let mut b = Bar::new(&g, HWND::default())?;
     (b.folders, b.in_workspace) = read_folders(&b.workspace, &[]);
-    if let Some(p) = open.and_then(|i| b.folders.get(i)).map(|f| f.path.clone()) {
+    let battery = usage::Battery { percent: 82, plugged: false, charging: false, left: Some(312) };
+    let gb = |n: f64| (n * 1_073_741_824.0) as u64;
+    b.now = usage::Now {
+        cpu: Some(12.0),
+        gpu: Some(4.0),
+        no_gpu: false,
+        ram: 41.0,
+        used: gb(6.5),
+        total: gb(15.8),
+        battery: Some(battery),
+    };
+    let what = match open {
+        "cpu" => Some(What::Cpu),
+        "gpu" => Some(What::Gpu),
+        "ram" => Some(What::Ram),
+        "battery" => Some(What::Battery),
+        _ => None,
+    };
+    b.open_usage(what);
+    let size = |ram: f64, percent: f64| if what == Some(What::Ram) { ram * 1_048_576.0 } else { percent };
+    b.programs = [
+        ("Microsoft Edge", size(1940.0, 5.2)),
+        ("Windows desktop", size(612.0, 2.4)),
+        ("Photos", size(388.0, 1.1)),
+        ("Windows services", size(301.0, 0.6)),
+        ("Notepad", size(74.0, 0.1)),
+    ]
+    .map(|(name, value)| usage::App { name: name.into(), value })
+    .into_iter()
+    .take(b.program_rows)
+    .collect();
+    if let Some(p) = open.parse().ok().and_then(|i: usize| b.folders.get(i)).map(|f| f.path.clone()) {
         (b.folders, b.in_workspace) = read_folders(&b.workspace, &[p]);
     }
     b.show.snap(1.0);
-    b.wide.snap(if open.is_some() || !query.is_empty() { 1.0 } else { 0.0 });
+    b.wide.snap(if !open.is_empty() || !query.is_empty() { 1.0 } else { 0.0 });
     if !query.is_empty() {
         shell::build_index_now(&b.index, &b.workspace);
         (b.query, b.typing) = (query.into(), true);
@@ -1480,7 +2158,7 @@ mod tests {
                 b.message(g, m, WPARAM(w), at);
             }
         };
-        match d.roll(37) {
+        match d.roll(47) {
             0..=9 => send(WM_MOUSEMOVE, 0),
             10..=14 => {
                 send(WM_MOUSEMOVE, 0);
@@ -1503,6 +2181,25 @@ mod tests {
             // folders and files disappear
             33 => b.folders.truncate(1 + d.roll(9) as usize),
             34 => b.load(),
+            36..=37 => send(WM_USAGE, 0),
+            38 => b.open_usage([What::Cpu, What::Gpu, What::Ram, What::Battery].get(d.roll(5) as usize).copied()),
+            // the battery is taken out, a graphics driver ends, everything is at its limit
+            39 => b.now = usage::Now { no_gpu: d.roll(2) == 0, battery: None, ..b.now },
+            40 => (b.now.cpu, b.now.gpu, b.now.ram) = (Some(100.0), Some(100.0), 100.0),
+            // somebody drags something over it
+            41..=44 => {
+                b.drag = vec![b.workspace.join("02 Docs\\note 1 about something or other.txt")];
+                b.pass_over(x as f32, y as f32);
+                if let Some(dir) = b.drop_place(x as f32, y as f32) {
+                    assert!(dir.is_absolute() && !dir.ends_with("02 Docs"), "{dir:?}");
+                }
+            }
+            45 => {
+                b.drag.clear();
+                b.busy = d.roll(3) == 0;
+                let record = (d.roll(2) == 0).then(|| b.workspace.join("a record"));
+                b.moved = (d.roll(3) > 0).then(|| Moved::new("12 MOVED", "into the Workspace", record));
+            }
             35 => b.newer = (d.roll(3) > 0).then(update::Version::long),
             _ => b.index.lock().unwrap().truncate(d.roll(60) as usize),
         }
@@ -1524,6 +2221,65 @@ mod tests {
         b.index.lock().unwrap().clear();
         b.render(&g);
         assert_eq!((0..was.len()).filter_map(|k| b.hit_path(k)).collect::<Vec<_>>(), was);
+        finish(b);
+    }
+
+    #[test]
+    fn rows_move_closer_together_on_a_small_screen() {
+        for s in [1.0, 1.25, 1.5, 2.0, 3.0] {
+            assert_eq!(row_height(462.0 * s, 11, s), 42.0 * s);
+            assert_eq!(row_height(9000.0, 1, s), 42.0 * s);
+            let h = row_height(346.0 * s, 11, s);
+            assert!(h > 30.0 * s && 11.0 * h <= 346.0 * s, "{h}");
+            assert!(13.0 * row_height(346.0 * s, 13, s) <= 346.0 * s);
+            assert_eq!(row_height(100.0 * s, 11, s), 25.0 * s); // still easy to hit; the rest can be scrolled to
+            assert_eq!(row_height(-500.0, 40, s), 25.0 * s);
+        }
+    }
+
+    #[test]
+    fn this_pc_and_the_recycle_bin_share_a_row() {
+        let (g, mut b) = bar("places");
+        b.show.snap(1.0);
+        b.wide.snap(1.0);
+        b.render(&g);
+        b.height.snap(b.height.to);
+        b.render(&g);
+        let at = |b: &Bar, place| b.rows.iter().find(|r| r.1 == Row::Place(place)).map(|r| r.0);
+        let (pc, bin) = (at(&b, Place::Pc).unwrap(), at(&b, Place::Bin).unwrap());
+        assert!(pc.top == bin.top && pc.bottom == bin.bottom && pc.right == bin.left && bin.right < b.panel.right);
+        let y = (pc.top + pc.bottom) / 2.0;
+        for (x, place) in [(pc.left + 1.0, Place::Pc), (pc.right - 1.0, Place::Pc), (bin.left + 1.0, Place::Bin)] {
+            let row = b.row_at(x, y).unwrap().1;
+            assert!(matches!(b.click(&g, &row, x), Act::Place(p) if p == place), "{x}");
+            assert!(matches!(b.right_click(&row), Act::Place(p) if p == place), "{x}");
+        }
+        // the narrow bar shows only the first, and opens before a click counts
+        b.wide.snap(0.0);
+        b.render(&g);
+        assert!(at(&b, Place::Pc).is_some() && at(&b, Place::Bin).is_none());
+        assert!(matches!(b.click(&g, &Row::Place(Place::Pc), b.panel.left + 30.0), Act::None));
+        finish(b);
+    }
+
+    #[test]
+    fn a_double_click_on_undo_does_not_tidy_again() {
+        let (g, mut b) = bar("undo");
+        b.wide.snap(1.0);
+        b.render(&g);
+        let (tidy, undo) = (b.panel.left + 90.0 * b.s, b.panel.right - 30.0 * b.s);
+        let ago = |s| Instant::now() - Duration::from_millis(s);
+        assert!(matches!(b.click(&g, &Row::Tidy, tidy), Act::Tidy));
+        b.moved = Some(Moved { at: ago(2000), ..Moved::new("1 MOVED", "", Some("a record".into())) });
+        assert!(matches!(b.click(&g, &Row::Tidy, undo), Act::PutBack(r) if r == Path::new("a record")));
+        b.busy = true;
+        assert!(matches!(b.click(&g, &Row::Tidy, undo), Act::None));
+        (b.busy, b.moved) = (false, Some(Moved::new("PUT BACK", "", None)));
+        assert!(matches!(b.click(&g, &Row::Tidy, undo), Act::None));
+        b.moved = Some(Moved { at: ago(2000), ..Moved::new("PUT BACK", "", None) });
+        assert!(matches!(b.click(&g, &Row::Tidy, undo), Act::Tidy));
+        b.wide.snap(0.0);
+        assert!(matches!(b.click(&g, &Row::Tidy, tidy), Act::None));
         finish(b);
     }
 

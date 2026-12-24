@@ -14,11 +14,14 @@ you for it.
 
 - It runs with your normal rights, never as administrator, and installs no driver or service.
 - It never downloads or installs anything. Its only network connection is the [update notice](PRIVACY.md#the-update-notice):
-  one question a day to a fixed address on github.com over HTTPS, in a separate process that ends right after. All it takes
-  from the answer is a version number, and only if it is a release of this project. A click on the notice opens this
-  project's download page, an address that is built into the program. With the switch off, it never goes online.
-- It never deletes your files. Undo records are checked, so an altered one can't move things out of the Workspace to
-  anywhere but the desktop.
+  one question, at each start, twice a day and when you click, to a fixed address on github.com over HTTPS, in a separate
+  process that ends right after. All it takes from the answer is a version number, and only if it is a release of this
+  project. A click on the notice opens this project's download page, an address that is built into the program. With the
+  switch off, it never goes online.
+- It never deletes your files. Undo records are checked: an altered one can't overwrite anything, or move it to another
+  drive or into the network. Run as administrator, Deskslab puts things back on the desktop only.
+- Things dropped on the side bar move only within one drive. A path in the network is refused before anything asks for it,
+  because asking could already give away your sign-in.
 - Windows loads its libraries from `System32` only, so a planted DLL next to the download is ignored. In 1.0.0 this did
   not cover libraries that other libraries ask for; since 1.1.0 it does, and every build is tested with a fake of each.
 - The program is built with control flow guard, shadow stacks and overflow checks, and has one dependency: Microsoft's

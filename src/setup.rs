@@ -10,7 +10,7 @@
 
 use crate::paths::{paths, same, EXE};
 use crate::settings::Settings;
-use crate::{guide, log, shell, tidy};
+use crate::{auto, guide, log, shell, tidy};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -609,6 +609,9 @@ pub fn install(c: &Choices, tell: &mut dyn FnMut(Step, State)) -> std::result::R
         .map_err(|e| format!("Could not make the folder {}: {e}", settings.workspace.display()))?;
     remember_folders(&made);
     settings.save().map_err(|e| format!("Could not save the settings: {e}"))?;
+    if let Err(e) = auto::installed(settings.auto) {
+        log::note(&format!("could not note what stays on the desktop: {e}"));
+    }
     out.workspace = settings.workspace.clone();
     tell(Step::Folders, State::Done);
 
@@ -682,6 +685,38 @@ pub fn install(c: &Choices, tell: &mut dyn FnMut(Step, State)) -> std::result::R
     Ok(out)
 }
 
+/// Only one Deskslab process at a time moves files.
+pub struct Turn(HANDLE);
+
+impl Turn {
+    /// `None` when another one is still at it after `wait` milliseconds.
+    pub fn take(wait: u32) -> Option<Self> {
+        unsafe {
+            let h = CreateMutexW(None, false, w!("Local\\Deskslab.Files")).ok()?;
+            let r = WaitForSingleObject(h, wait);
+            if r == WAIT_OBJECT_0 || r == WAIT_ABANDONED {
+                return Some(Self(h));
+            }
+            let _ = CloseHandle(h);
+            None
+        }
+    }
+
+    /// For somebody who has clicked and waits for the result.
+    fn soon() -> io::Result<Self> {
+        Self::take(20_000).ok_or_else(|| io::Error::other("Deskslab is still moving other files"))
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
 pub fn records() -> PathBuf {
     paths().data.join("tidy")
 }
@@ -692,11 +727,43 @@ pub fn tidy_now(
     workspace: &Path,
     progress: &mut dyn FnMut(usize, usize),
 ) -> io::Result<tidy::Report> {
+    let _turn = Turn::soon()?;
+    move_out(plan, kinds, workspace, false, progress)
+}
+
+/// `auto`: Deskslab does this by itself. The caller has the turn.
+pub fn move_out(
+    plan: &tidy::Plan,
+    kinds: &[tidy::Kind],
+    workspace: &Path,
+    auto: bool,
+    progress: &mut dyn FnMut(usize, usize),
+) -> io::Result<tidy::Report> {
     let p = paths();
-    let r = tidy::run(plan, &|k| kinds.contains(&k), (&p.desktop, &p.public_desktop), workspace, &records(), progress)?;
+    let chosen = |k| kinds.contains(&k);
+    let r = tidy::run(plan, &chosen, (&p.desktop, &p.public_desktop), workspace, &records(), auto, progress)?;
     shell::refresh(&p.desktop);
     shell::refresh(&p.public_desktop);
-    note_report("tidied the desktop", &r);
+    note_report(if auto { "tidied new things" } else { "tidied the desktop" }, &r);
+    auto::stay(&r.places); // when somebody brings one of them back
+    Ok(r)
+}
+
+/// Move what was dropped on a folder of the side bar into that folder.
+pub fn drop_into(dir: &Path, things: &[PathBuf]) -> io::Result<tidy::Report> {
+    let p = paths();
+    let _turn = Turn::soon()?;
+    let mut keep = vec![p.desktop.clone(), p.public_desktop.clone(), p.documents.clone(), p.downloads.clone()];
+    keep.extend([p.pictures.clone(), p.install.clone(), p.data.clone(), Settings::load().workspace]);
+    keep.extend(p.personal.clone());
+    keep.retain(|k| !k.as_os_str().is_empty());
+    let r = tidy::drop_into(dir, things, &keep, &records())?;
+    let mut places: Vec<&Path> = things.iter().filter_map(|t| t.parent()).chain([dir]).collect();
+    places.sort();
+    places.dedup();
+    places.into_iter().filter(|d| tidy::drive(d).is_some()).for_each(shell::refresh);
+    note_report(&format!("dropped into {}", dir.display()), &r);
+    auto::stay(&r.places); // on the desktop, too: somebody has put it there on purpose
     Ok(r)
 }
 
@@ -707,15 +774,30 @@ fn note_report(what: &str, r: &tidy::Report) {
 
 /// Undo the latest tidy-up. `None` when there is nothing to undo.
 pub fn put_back(progress: &mut dyn FnMut(usize, usize)) -> Option<io::Result<tidy::Report>> {
+    let _turn = match Turn::soon() {
+        Ok(t) => t,
+        Err(e) => return Some(Err(e)),
+    };
+    Some(take_back(&tidy::open_records(&records()).into_iter().next()?, progress))
+}
+
+/// Undo one record. The caller has the turn.
+fn take_back(record: &Path, progress: &mut dyn FnMut(usize, usize)) -> io::Result<tidy::Report> {
     let p = paths();
-    let rec = tidy::open_records(&records()).into_iter().next()?;
-    let r = tidy::undo(&rec, (&p.desktop, &p.public_desktop), progress);
-    shell::refresh(&p.desktop);
-    shell::refresh(&p.public_desktop);
-    if let Ok(r) = &r {
-        note_report("put the desktop back", r);
-    }
-    Some(r)
+    let r = tidy::undo(record, (&p.desktop, &p.public_desktop), !elevated(), progress)?;
+    let mut places: Vec<&Path> = r.places.iter().filter_map(|t| t.parent()).chain([&*p.desktop]).collect();
+    places.sort();
+    places.dedup();
+    places.into_iter().for_each(shell::refresh);
+    note_report("put things back", &r);
+    auto::stay(&r.places);
+    Ok(r)
+}
+
+/// Undo one particular record: what the side bar has just done.
+pub fn put_back_one(record: &Path) -> io::Result<tidy::Report> {
+    let _turn = Turn::soon()?;
+    take_back(record, &mut |_, _| {})
 }
 
 fn made_list() -> PathBuf {
@@ -739,13 +821,12 @@ pub fn uninstall(put_files_back: bool, tell: &mut dyn FnMut(&str)) -> Vec<String
     close_windows();
     if put_files_back {
         tell("Putting your files back");
-        while let Some(r) = put_back(&mut |_, _| {}) {
-            match r {
-                Ok(r) if r.left.is_empty() => continue,
+        let _turn = Turn::take(20_000);
+        for record in tidy::open_records(&records()) {
+            match take_back(&record, &mut |_, _| {}) {
                 Ok(r) => problems.extend(r.left.into_iter().map(|s| format!("{} stayed: {}", s.name, s.why))),
                 Err(e) => problems.push(format!("Some files could not be put back: {e}")),
             }
-            break;
         }
     }
     tell("Closing the side bar and wallpaper");

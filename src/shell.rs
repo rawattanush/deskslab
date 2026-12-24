@@ -110,6 +110,33 @@ pub fn running_programs() -> Vec<PathBuf> {
     pids.into_iter().filter_map(program_of).collect()
 }
 
+/// The titles of all windows on the screen, in lower case. They tell which documents and folders are open.
+pub fn window_titles() -> Vec<String> {
+    unsafe extern "system" fn add(h: HWND, to: LPARAM) -> BOOL {
+        let mut buf = [0u16; 512];
+        if IsWindowVisible(h).as_bool() && GetWindowTextW(h, &mut buf) > 0 {
+            (*(to.0 as *mut Vec<String>)).push(from_wide(&buf).to_lowercase());
+        }
+        TRUE
+    }
+    let mut v: Vec<String> = vec![];
+    let _ = unsafe { EnumWindows(Some(add), LPARAM(&mut v as *mut _ as isize)) };
+    v
+}
+
+/// What Windows calls a new folder, in the language of this PC.
+pub fn new_folder_name() -> String {
+    const NEW_FOLDER: u32 = 16888;
+    unsafe {
+        let mut buf = [0u16; 128];
+        if let Ok(shell) = LoadLibraryExW(w!("shell32.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) {
+            LoadStringW(shell, NEW_FOLDER, PWSTR(buf.as_mut_ptr()), buf.len() as i32);
+            let _ = FreeLibrary(shell);
+        }
+        Some(from_wide(&buf)).filter(|s| !s.is_empty()).unwrap_or_else(|| "New folder".into())
+    }
+}
+
 // ------------------------------------------------------------------ opening things
 
 fn execute(file: &Path, args: &str, dir: &Path) {
@@ -128,6 +155,11 @@ fn execute(file: &Path, args: &str, dir: &Path) {
 /// Open a file or folder as a double-click in File Explorer would.
 pub fn open(path: &Path) {
     execute(path, "", path.parent().unwrap_or(Path::new("")));
+}
+
+/// Open one of the places that Explorer knows by a name, such as the Recycle Bin.
+pub fn open_place(name: &'static str) {
+    execute(&crate::paths::explorer(), name, Path::new(""));
 }
 
 /// Open a web page in the browser. `'static`: only addresses that are part of the program, never one that was read or

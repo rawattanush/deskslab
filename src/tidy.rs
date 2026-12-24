@@ -57,6 +57,21 @@ impl Kind {
         }
     }
 
+    /// Its name in the settings file.
+    pub fn key(self) -> &'static str {
+        match self {
+            Kind::Docs => "docs",
+            Kind::Images => "images",
+            Kind::Media => "media",
+            Kind::Code => "code",
+            Kind::Installers => "installers",
+            Kind::Folders => "folders",
+            Kind::Other => "other",
+            Kind::Projects => "projects",
+            Kind::Shortcuts => "shortcuts",
+        }
+    }
+
     /// Where it goes inside the Workspace.
     pub fn folder(self) -> &'static str {
         match self {
@@ -142,10 +157,15 @@ impl Around {
     }
 }
 
-const HIDDEN_OR_SYSTEM: u32 = 0x2 | 0x4;
+pub const HIDDEN_OR_SYSTEM: u32 = 0x2 | 0x4;
 
 /// Decide what would happen to everything on the desktop. Changes nothing.
 pub fn scan(desktop: &Path, around: &Around) -> io::Result<Plan> {
+    scan_some(desktop, around, &|_| true)
+}
+
+/// The same for the things with certain names only, which saves looking into all other folders.
+pub fn scan_some(desktop: &Path, around: &Around, wanted: &dyn Fn(&str) -> bool) -> io::Result<Plan> {
     let mut entries = vec![];
     let mut plan = Plan::default();
     for e in fs::read_dir(desktop)?.flatten() {
@@ -171,7 +191,7 @@ pub fn scan(desktop: &Path, around: &Around) -> io::Result<Plan> {
     let programs: Vec<String> =
         names.iter().filter(|n| ext(n) == "exe" && !is_installer(n)).map(|n| stem(n).to_string()).collect();
 
-    for (name, path, md) in entries {
+    for (name, path, md) in entries.into_iter().filter(|e| wanted(&e.0)) {
         let verdict = if md.file_type().is_symlink() {
             Err("it is a link to somewhere else")
         } else if around.keep.iter().any(|k| within(k, &path)) {
@@ -190,19 +210,19 @@ pub fn scan(desktop: &Path, around: &Around) -> io::Result<Plan> {
             Err(why) => plan.stays.push(Stay { name, why: why.into() }),
         }
     }
-    scan_shared(around, &mut plan);
+    scan_shared(around, wanted, &mut plan);
     Ok(plan)
 }
 
 /// Shortcuts on the shared desktop look like any other, so they are either moved too or listed with the reason.
-fn scan_shared(around: &Around, plan: &mut Plan) {
+fn scan_shared(around: &Around, wanted: &dyn Fn(&str) -> bool, plan: &mut Plan) {
     let mut names: Vec<String> = fs::read_dir(&around.shared)
         .into_iter()
         .flatten()
         .flatten()
         .filter(|e| e.metadata().is_ok_and(|m| m.is_file() && m.file_attributes() & HIDDEN_OR_SYSTEM == 0))
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| is_shortcut(n))
+        .filter(|n| is_shortcut(n) && wanted(n))
         .collect();
     names.sort_by_key(|n| n.to_lowercase());
     // moving it back later needs the right to add files there
@@ -223,9 +243,15 @@ const DELETE: u32 = 0x1_0000;
 
 /// Would Windows let us do this? Asks for the right and gives it straight back; nothing is changed.
 fn may(path: &Path, right: u32) -> bool {
+    open_for(path, right).is_ok()
+}
+
+/// Open a file, a folder, or a link itself, in a way that keeps nobody else from using it.
+pub fn open_for(path: &Path, right: u32) -> io::Result<File> {
     const SHARE_ALL: u32 = 7;
     const FOLDERS_TOO: u32 = 0x0200_0000; // FILE_FLAG_BACKUP_SEMANTICS
-    File::options().access_mode(right).share_mode(SHARE_ALL).custom_flags(FOLDERS_TOO).open(path).is_ok()
+    const LINKS_THEMSELVES: u32 = 0x0020_0000; // FILE_FLAG_OPEN_REPARSE_POINT
+    File::options().access_mode(right).share_mode(SHARE_ALL).custom_flags(FOLDERS_TOO | LINKS_THEMSELVES).open(path)
 }
 
 fn ext(name: &str) -> String {
@@ -397,11 +423,21 @@ fn is_personal(name: &str) -> bool {
     ext(name) != "md" && matches!(file_kind(name, &[]), Ok(Kind::Docs | Kind::Images | Kind::Media))
 }
 
+/// Folders that people who write a program put its code in. Finished programs keep their scripts elsewhere.
+fn is_workshop(name: &str) -> bool {
+    matches!(name, "src" | "source" | "backend" | "frontend" | "server" | "client" | "cmd" | "internal" | "tests")
+}
+
+/// Python with its packages, under whatever name: made by `venv` or by Conda. Conda itself is a program.
+fn is_environment(dir: &Path) -> bool {
+    dir.join("pyvenv.cfg").is_file() || dir.join("conda-meta").is_dir() && !dir.join("condabin").is_dir()
+}
+
 /// Tell what a folder is by what is in it, never by what it is called. Only names are read, not contents.
 fn look_inside(top: &Path) -> io::Result<Inside> {
     // per level: project marks, source files, personal files
     let (mut marks, mut code, mut own) = ([0usize; LEVELS], [0usize; LEVELS], [0usize; LEVELS]);
-    let (mut starts, mut sources, mut programs) = (false, vec![], vec![]);
+    let (mut starts, mut workshop, mut sources, mut programs) = (false, false, vec![], vec![]);
     let mut seen = 0;
     let mut queue = VecDeque::from([(top.to_path_buf(), 0usize, false)]);
     while let Some((dir, level, in_project)) = queue.pop_front() {
@@ -429,8 +465,8 @@ fn look_inside(top: &Path) -> io::Result<Inside> {
                     || name.ends_with("_files")
                     || matches!(name.as_str(), "node_modules" | "venv" | "__pycache__" | "site-packages");
                 if level + 1 < LEVELS && !made_by_tools {
-                    if e.path().join("pyvenv.cfg").is_file() {
-                        marks_here += 1; // a Python environment under another name
+                    if is_environment(&e.path()) {
+                        marks_here += 1;
                     } else {
                         below.push(e.path());
                     }
@@ -450,6 +486,9 @@ fn look_inside(top: &Path) -> io::Result<Inside> {
         }
         marks[level] += marks_here;
         code[level] += code_here;
+        workshop |= level == 1
+            && code_here > 0
+            && dir.file_name().is_some_and(|d| is_workshop(&d.to_string_lossy().to_lowercase()));
         // main.exe or output.exe next to main.cpp, and what is inside a project further down, was built there and is not a
         // program somebody installed
         programs_here.retain(|p| !(compiled && ext(p) == "exe"));
@@ -467,6 +506,11 @@ fn look_inside(top: &Path) -> io::Result<Inside> {
 
     let program_on_top = programs.iter().any(|p| p.0 == 0);
     if marks[0] > 0 && (!program_on_top || code[0] > 0) {
+        return Ok(Inside::Project);
+    }
+    // "tool.exe" next to "src", or "main.py" and a tool in a folder of its own; a finished program brings libraries along
+    let few_tools = programs.len() < 4 && programs.iter().all(|p| ext(&p.1) == "exe");
+    if few_tools && (workshop || starts && code[0] > 0 && !program_on_top) {
         return Ok(Inside::Project);
     }
     if programs.iter().any(|p| p.0 < 2) {
@@ -544,6 +588,32 @@ pub fn remove_if_empty(mut dirs: Vec<PathBuf>) {
 pub struct Report {
     pub moved: usize,
     pub left: Vec<Stay>,
+    /// Where the moved things are now.
+    pub places: Vec<PathBuf>,
+    /// The record that takes these moves back.
+    pub record: Option<PathBuf>,
+}
+
+impl Report {
+    fn note(&mut self, name: &str, result: Result<PathBuf, String>) {
+        match result {
+            Ok(to) => {
+                self.moved += 1;
+                self.places.push(to);
+            }
+            Err(why) => self.left.push(Stay { name: name.into(), why }),
+        }
+    }
+
+    /// Nothing moved: nothing to take back either.
+    fn close(mut self, record: Record) -> Self {
+        if self.moved == 0 {
+            record.discard();
+        } else {
+            self.record = Some(record.path);
+        }
+        self
+    }
 }
 
 const HEADER: &str = "deskslab tidy record 1";
@@ -552,14 +622,19 @@ const DONE: &str = "undone";
 /// The first word of a line in the record: moved from the user's own desktop, or from the shared one.
 const MOVE: &str = "move";
 const SHARED: &str = "shared";
+/// Dropped on a folder of the side bar; with the full old path, because it can come from anywhere.
+const FROM: &str = "from";
+/// The second line of a record that Deskslab goes on writing for a day, as it tidies by itself.
+const AUTO: &str = "auto";
 
-/// Move the chosen kinds into the Workspace.
+/// Move the chosen kinds into the Workspace. `auto`: nobody asked for it just now.
 pub fn run(
     plan: &Plan,
     chosen: &dyn Fn(Kind) -> bool,
     (desktop, shared): (&Path, &Path),
     workspace: &Path,
     records: &Path,
+    auto: bool,
     progress: &mut dyn FnMut(usize, usize),
 ) -> io::Result<Report> {
     let items: Vec<&Item> = plan.items.iter().filter(|i| chosen(i.kind)).collect();
@@ -567,8 +642,11 @@ pub fn run(
     if items.is_empty() {
         return Ok(report);
     }
+    if !workspace.is_absolute() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "there is no Workspace"));
+    }
     fs::create_dir_all(workspace)?;
-    let mut record = Record::create(records)?; // no record, no moves
+    let mut record = if auto { Record::of_today(records)? } else { Record::create(records)? }; // no record, no moves
     for (n, item) in items.iter().enumerate() {
         progress(n, items.len());
         let dir = workspace.join(item.kind.folder());
@@ -577,35 +655,108 @@ pub fn run(
             record.line(&["made", &dir.to_string_lossy()])?;
         }
         let (from, word) = if item.shared { (shared, SHARED) } else { (desktop, MOVE) };
-        match move_free(&from.join(&item.name), &dir, &item.name, &mut |to| {
+        let result = move_free(&from.join(&item.name), &dir, &item.name, &mut |to| {
             record.line(&[word, &item.name, &to.to_string_lossy()])
-        })? {
-            Ok(_) => report.moved += 1,
-            Err(why) => report.left.push(Stay { name: item.name.clone(), why }),
-        }
+        })?;
+        report.note(&item.name, result);
     }
     progress(items.len(), items.len());
-    if report.moved == 0 {
-        record.discard();
+    Ok(report.close(record))
+}
+
+/// The letter of the drive a path begins with. `None` for a place in the network, which is not even looked at: asking
+/// for a file there would sign this user in to somebody else's PC.
+pub fn drive(path: &Path) -> Option<u8> {
+    use std::path::Prefix::{Disk, VerbatimDisk};
+    match path.components().next()? {
+        Component::Prefix(p) => match p.kind() {
+            Disk(d) | VerbatimDisk(d) if path.has_root() => Some(d.to_ascii_uppercase()),
+            _ => None,
+        },
+        _ => None,
     }
-    Ok(report)
+}
+
+/// Why something can't be dropped on the folder `dir`, as far as the two paths tell.
+pub fn misfit(thing: &Path, dir: &Path) -> Option<&'static str> {
+    if drive(thing).is_none() || drive(thing) != drive(dir) {
+        return Some("it is on another drive");
+    }
+    let Some(name) = thing.file_name() else { return Some("a whole drive can't move") };
+    let plain = name.to_str().is_some_and(|n| is_plain(n) && !n.ends_with(['.', ' ']));
+    if !plain || thing.to_str().is_none() || thing.components().any(|c| c == Component::ParentDir) {
+        return Some("its name can't be written down safely");
+    }
+    if thing.parent().is_some_and(|p| paths::same(p, dir)) {
+        return Some("it is already there");
+    }
+    within(dir, thing).then_some("a folder can't go into itself")
+}
+
+/// Why something may not be dropped on the folder `dir`. `keep`: places that must not move, and what is around them.
+fn refuse(thing: &Path, dir: &Path, keep: &[PathBuf]) -> Option<&'static str> {
+    if let Some(why) = misfit(thing, dir) {
+        return Some(why);
+    }
+    let Ok(md) = fs::symlink_metadata(thing) else { return Some("it is no longer there") };
+    // both: what Windows calls a protected system file
+    if md.file_attributes() & HIDDEN_OR_SYSTEM == HIDDEN_OR_SYSTEM {
+        return Some("it belongs to Windows");
+    }
+    // a path can also be written in short, like C:\Users\Me\DESKTO~1; where a link leads to is not looked at
+    let full = if md.file_type().is_symlink() { None } else { fs::canonicalize(thing).ok() };
+    let kept = |p: &Path| keep.iter().any(|k| within(k, p));
+    (kept(thing) || full.is_some_and(|f| kept(&f))).then_some("Windows or Deskslab uses this place")
+}
+
+/// Move what somebody has dropped on a folder of the side bar. The person chose the things and the place, so only
+/// what can't work or can't be undone is refused.
+pub fn drop_into(dir: &Path, things: &[PathBuf], keep: &[PathBuf], records: &Path) -> io::Result<Report> {
+    let mut report = Report::default();
+    let mut record = Record::create(records)?;
+    for thing in things {
+        let name = thing.file_name().unwrap_or(thing.as_os_str()).to_string_lossy();
+        let result = match refuse(thing, dir, keep) {
+            Some(why) => Err(why.into()),
+            None => move_free(thing, dir, &name, &mut |to| {
+                record.line(&[FROM, &thing.to_string_lossy(), &to.to_string_lossy()])
+            })?,
+        };
+        report.note(&name, result);
+    }
+    Ok(report.close(record))
 }
 
 /// Put back everything from one record. What can't go back now stays in the record, to try again later.
+/// `anywhere`: what was dropped on the side bar may go back to the folder it came from, and not only to the desktop.
 pub fn undo(
     record: &Path,
     (desktop, shared): (&Path, &Path),
+    anywhere: bool,
     progress: &mut dyn FnMut(usize, usize),
 ) -> io::Result<Report> {
     let text = fs::read_to_string(record)?;
     if text.lines().next() != Some(HEADER) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "not a tidy record"));
     }
-    let (mut moves, mut made): (Vec<(&str, &str, &str)>, Vec<PathBuf>) = (vec![], vec![]);
-    for l in text.lines().skip(1) {
+    // the line, where the thing came from, its name, where it went
+    let mut moves: Vec<(&str, &Path, &str, &str)> = vec![];
+    let mut made: Vec<PathBuf> = vec![];
+    // no altered line sends us into the network, unless the desktop itself is there
+    let near = |p: &str| drive(Path::new(p)).is_some() || drive(desktop).is_none();
+    for l in text.lines().skip(1).filter(|l| l.rsplit('\t').next().is_some_and(near)) {
         match l.split('\t').collect::<Vec<_>>()[..] {
             // a damaged record must not send anything outside the desktop
-            [word @ (MOVE | SHARED), name, to] if is_plain(name) => moves.push((word, name, to)),
+            [MOVE, name, to] if is_plain(name) => moves.push((l, desktop, name, to)),
+            [SHARED, name, to] if is_plain(name) => moves.push((l, shared, name, to)),
+            // or, for what was dropped on the side bar, anywhere but to a folder there is on the same drive
+            [FROM, from, to] => {
+                let from = Path::new(from);
+                let Some(name) = from.file_name().and_then(|n| n.to_str()).filter(|n| is_plain(n)) else { continue };
+                let dots = from.components().any(|c| c == Component::ParentDir);
+                let home = from.parent().filter(|h| !dots && drive(h).is_some() && drive(h) == drive(Path::new(to)));
+                moves.push((l, home.filter(|_| anywhere).unwrap_or(desktop), name, to));
+            }
             ["made", dir] => made.push(dir.into()),
             _ => {}
         }
@@ -613,20 +764,19 @@ pub fn undo(
     let mut report = Report::default();
     let mut kept = vec![];
     let total = moves.len();
-    for (n, (word, name, to)) in moves.into_iter().rev().enumerate() {
+    for (n, (line, home, name, to)) in moves.into_iter().rev().enumerate() {
         progress(n, total);
         // a line without a file behind it is a move that failed, or something its owner has since moved or deleted
         if fs::symlink_metadata(to).is_err() {
             continue;
         }
-        let home = if word == SHARED { shared } else { desktop };
-        match move_free(Path::new(to), home, name, &mut |_| Ok(()))? {
-            Ok(_) => report.moved += 1,
-            Err(why) => {
-                report.left.push(Stay { name: name.into(), why });
-                kept.push(format!("{word}\t{name}\t{to}"));
-            }
+        // asked only now: the folder may itself have come back a moment ago
+        let home = if home.is_dir() { home } else { desktop };
+        let result = move_free(Path::new(to), home, name, &mut |_| Ok(()))?;
+        if result.is_err() {
+            kept.push(line.to_string());
         }
+        report.note(name, result);
     }
     progress(total, total);
     if kept.is_empty() {
@@ -666,6 +816,8 @@ pub fn open_records(records: &Path) -> Vec<PathBuf> {
 struct Record {
     path: PathBuf,
     file: File,
+    /// How long it was before, if it is not new.
+    before: Option<u64>,
 }
 
 impl Record {
@@ -676,7 +828,7 @@ impl Record {
             let path = dir.join(format!("{stamp}-{n:02}.{OPEN}"));
             match File::options().write(true).create_new(true).open(&path) {
                 Ok(file) => {
-                    let mut r = Self { path, file };
+                    let mut r = Self { path, file, before: None };
                     r.line(&[HEADER])?;
                     return Ok(r);
                 }
@@ -687,6 +839,27 @@ impl Record {
         Err(io::ErrorKind::AlreadyExists.into())
     }
 
+    /// What Deskslab tidies by itself comes in small portions. They share a record, so that one click puts a day of them
+    /// back; but not when somebody has tidied, or dropped something, since: the last thing done is the first undone.
+    fn of_today(dir: &Path) -> io::Result<Self> {
+        let today = &crate::log::now()[..10];
+        if let Some(path) = open_records(dir).into_iter().next() {
+            let text = fs::read_to_string(&path).unwrap_or_default();
+            let named = path.file_name().is_some_and(|n| n.to_string_lossy().starts_with(today));
+            if named && text.lines().take(2).eq([HEADER, AUTO]) {
+                let mut file = File::options().append(true).open(&path)?;
+                if !text.ends_with('\n') {
+                    file.write_all(b"\r\n")?; // a power cut in the middle of a line
+                }
+                let before = Some(file.metadata()?.len());
+                return Ok(Self { path, file, before });
+            }
+        }
+        let mut r = Self::create(dir)?;
+        r.line(&[AUTO])?;
+        Ok(r)
+    }
+
     /// Append a line and wait until it is really on the disk.
     fn line(&mut self, parts: &[&str]) -> io::Result<()> {
         self.file.write_all((parts.join("\t") + "\r\n").as_bytes())?;
@@ -694,6 +867,11 @@ impl Record {
     }
 
     fn discard(self) {
+        if let Some(n) = self.before {
+            // the file was opened for adding only, which does not include shortening it
+            let _ = File::options().write(true).open(&self.path).and_then(|f| f.set_len(n));
+            return;
+        }
         drop(self.file);
         let _ = fs::remove_file(self.path);
     }
@@ -792,11 +970,12 @@ mod tests {
         }
         fn tidy(&self, plan: &Plan, chosen: &dyn Fn(Kind) -> bool) -> Report {
             let (desk, shared) = (self.at("Desktop"), self.at("Shared"));
-            run(plan, chosen, (&desk, &shared), &self.at("Workspace"), &self.at("records"), &mut |_, _| {}).unwrap()
+            let (workspace, records) = (self.at("Workspace"), self.at("records"));
+            run(plan, chosen, (&desk, &shared), &workspace, &records, false, &mut |_, _| {}).unwrap()
         }
         fn undo(&self) -> Report {
             let r = open_records(&self.at("records"));
-            undo(&r[0], (&self.at("Desktop"), &self.at("Shared")), &mut |_, _| {}).unwrap()
+            undo(&r[0], (&self.at("Desktop"), &self.at("Shared")), true, &mut |_, _| {}).unwrap()
         }
         /// Every file and folder below `s`, with file contents.
         fn tree(&self, s: &str) -> Vec<String> {
@@ -1079,8 +1258,9 @@ mod tests {
         pc.file(&format!("Desktop/{long}.txt"));
         let ws = pc.at(&"w".repeat(100));
         let plan = pc.scan();
-        let r = run(&plan, &|_| true, (&pc.at("Desktop"), &pc.at("Shared")), &ws, &pc.at("records"), &mut |_, _| {})
-            .unwrap();
+        let r =
+            run(&plan, &|_| true, (&pc.at("Desktop"), &pc.at("Shared")), &ws, &pc.at("records"), false, &mut |_, _| {})
+                .unwrap();
         assert_eq!(r.moved, 1, "{:?}", r.left);
     }
 
@@ -1098,7 +1278,7 @@ mod tests {
     #[test]
     fn projects_are_known_by_what_is_in_them() {
         let pc = Pc::new();
-        let folders: [(&str, &[&str], Inside); 32] = [
+        let folders: [(&str, &[&str], Inside); 43] = [
             // names that say nothing, contents that do
             ("Constitutional", &["constitution.pdf", "ask.py", "embed.py"], Inside::Project),
             ("papers and code", &["a.pdf", "b.pdf", "c.pdf", "d.pdf", "e.pdf", "main.py"], Inside::Project),
@@ -1122,6 +1302,22 @@ mod tests {
                 Inside::Project,
             ),
             ("dataset", &["train.py", "data/1.jpg", "data/2.jpg", "data/3.jpg", "data/4.jpg"], Inside::Project),
+            ("conda", &["notes.txt", "env/python.exe", "env/python312.dll", "env/conda-meta/history"], Inside::Project),
+            ("conda 2", &["src/graph.py", "graph-env/python.exe", "graph-env/conda-meta/history"], Inside::Project),
+            ("guard", &["guard.exe", "README.md", "src/parser.py", "src/rules.py"], Inside::Project),
+            ("guard 2", &["guard.exe", "Cargo.toml", "src/lib.rs", "tests/a.rs"], Inside::Project),
+            ("with a tool", &["main.py", "bin/pandoc.exe"], Inside::Project),
+            // Conda itself, and finished programs that bring some source along
+            ("conda-env", &["python.exe", "python312.dll", "conda-meta/history", "Lib/os.py"], Inside::Program),
+            (
+                "my tools",
+                &["conda/python.exe", "conda/conda-meta/history", "conda/condabin/conda.bat"],
+                Inside::Program,
+            ),
+            ("Portable 2", &["main.py", "python/python.exe", "python/python312.dll"], Inside::Program),
+            ("App 3", &["App.exe", "core.dll", "src/plugin.js"], Inside::Program),
+            ("Tools 2", &["a.exe", "b.exe", "c.exe", "d.exe", "src/x.c"], Inside::Program),
+            ("Portable", &["run.bat", "python/python.exe", "python/python312.dll", "app/main.py"], Inside::Program),
             // not projects
             ("my python project", &["plan.docx"], Inside::Plain),
             ("college", &["a.pdf", "b.pdf", "c.pdf", "d.pdf", "e.pdf", "lab/x.py"], Inside::Plain),
@@ -1159,6 +1355,157 @@ mod tests {
             }
             assert_eq!(look_inside(&pc.at("Desktop").join(name)).unwrap(), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn dropped_things_move_and_go_back_to_where_they_were() {
+        let pc = Pc::new();
+        for f in ["Downloads/a.pdf", "Downloads/Set/b.txt", "Desktop/c.txt", "Workspace/02 Docs/a.pdf"] {
+            pc.file(f);
+        }
+        let before = ["Downloads", "Desktop", "Workspace"].map(|d| pc.tree(d));
+        let (docs, records) = (pc.at("Workspace/02 Docs"), pc.at("records"));
+        let things = ["Downloads/a.pdf", "Downloads/Set", "Desktop/c.txt"].map(|f| pc.at(f));
+        let r = drop_into(&docs, &things, &[], &records).unwrap();
+        assert_eq!((r.moved, r.left.len()), (3, 0));
+        assert_eq!(fs::read_to_string(docs.join("a.pdf")).unwrap(), "Workspace/02 Docs/a.pdf", "nothing is replaced");
+        assert!(docs.join("a (2).pdf").is_file() && docs.join("Set/b.txt").is_file());
+        assert_eq!(r.places.len(), 3);
+        assert_eq!(pc.undo().moved, 3);
+        assert_eq!(["Downloads", "Desktop", "Workspace"].map(|d| pc.tree(d)), before);
+
+        // with administrator rights a record, which any program can write, is not trusted with other folders
+        drop_into(&docs, &[pc.at("Downloads/a.pdf")], &[], &records).unwrap();
+        let desks = (&*pc.at("Desktop"), &*pc.at("Shared"));
+        undo(&open_records(&records)[0], desks, false, &mut |_, _| {}).unwrap();
+        assert!(pc.at("Desktop/a.pdf").is_file() && !pc.at("Downloads/a.pdf").exists());
+
+        // the folder it came from has been deleted since
+        drop_into(&docs, &[pc.at("Downloads/Set/b.txt")], &[], &records).unwrap();
+        fs::remove_dir_all(pc.at("Downloads")).unwrap();
+        assert_eq!(pc.undo().moved, 1);
+        assert!(pc.at("Desktop/b.txt").is_file());
+    }
+
+    #[test]
+    fn a_folder_and_something_from_inside_it_go_back_together() {
+        for inner_first in [true, false] {
+            let pc = Pc::new();
+            let (set, a, deep) =
+                (pc.file("Somewhere/Set/b.txt"), pc.file("Somewhere/Set/a.txt"), pc.file("Somewhere/Set/x/c.txt"));
+            let set = set.parent().unwrap().to_path_buf();
+            fs::create_dir_all(pc.at("Workspace")).unwrap();
+            let mut things = vec![deep.clone(), a.clone(), set.clone()];
+            if !inner_first {
+                things.reverse();
+            }
+            let moved = drop_into(&pc.at("Workspace"), &things, &[], &pc.at("records")).unwrap().moved;
+            assert_eq!(moved, if inner_first { 3 } else { 1 }); // with the folder, what is in it has already moved
+            pc.undo();
+            assert!(a.is_file() && deep.is_file() && set.join("b.txt").is_file(), "inner first: {inner_first}");
+            assert!(!pc.at("Desktop/a.txt").exists() && !pc.at("Desktop/c.txt").exists());
+        }
+    }
+
+    #[test]
+    fn drops_that_make_no_sense_are_refused() {
+        let pc = Pc::new();
+        pc.file("Workspace/02 Docs/a.pdf");
+        pc.file("Desktop/b.pdf");
+        let (docs, keep) = (pc.at("Workspace/02 Docs"), [pc.at("Desktop"), pc.at("Workspace")]);
+        let c = docs.components().next().unwrap().as_os_str().to_string_lossy().into_owned();
+        let other = if c.starts_with(['Q', 'q']) { "R:" } else { "Q:" };
+        for (thing, why) in [
+            (docs.join("a.pdf"), "already there"),
+            (docs.clone(), "into itself"),
+            (pc.at("Workspace"), "into itself"),
+            (pc.at("Desktop"), "uses this place"),
+            (pc.at("nothing.txt"), "no longer there"),
+            (pc.at("Desktop/../Desktop/b.pdf"), "written down"),
+            (pc.at("Desktop/b.pdf."), "written down"),
+            (format!("{c}\\").into(), "a whole drive"),
+            (format!("{other}\\x.txt").into(), "another drive"),
+            ("\\\\server\\share\\x.txt".into(), "another drive"),
+            ("\\\\?\\UNC\\server\\share\\x.txt".into(), "another drive"),
+            ("\\\\.\\PhysicalDrive0".into(), "another drive"),
+            ("b.pdf".into(), "another drive"),
+            ("".into(), "another drive"),
+        ] {
+            let r = drop_into(&docs, std::slice::from_ref(&thing), &keep, &pc.at("records")).unwrap();
+            assert_eq!(r.moved, 0, "{thing:?}");
+            assert!(r.left[0].why.contains(why), "{thing:?}: {:?}", r.left);
+        }
+        assert!(open_records(&pc.at("records")).is_empty());
+        assert!(pc.at("Desktop/b.pdf").is_file());
+    }
+
+    #[test]
+    fn a_short_name_does_not_hide_a_folder_that_must_stay() {
+        use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+        let pc = Pc::new();
+        pc.file("My own documents/a.txt");
+        fs::create_dir_all(pc.at("Workspace")).unwrap();
+        let long = fs::canonicalize(pc.at("My own documents")).unwrap();
+        let mut buf = [0u16; 512];
+        let n = unsafe { GetShortPathNameW(PCWSTR(wide(&long).as_ptr()), Some(&mut buf)) } as usize;
+        let short = PathBuf::from(String::from_utf16_lossy(&buf[..n]).trim_start_matches("\\\\?\\"));
+        let r = drop_into(&pc.at("Workspace"), &[short], &[long], &pc.at("records")).unwrap();
+        assert!(r.moved == 0 && r.left[0].why.contains("uses this place"), "{r:?}");
+    }
+
+    #[test]
+    fn a_damaged_record_of_drops_harms_nothing() {
+        let pc = Pc::new();
+        let to = pc.file("Workspace/a.txt").display().to_string();
+        fs::create_dir_all(pc.at("records")).unwrap();
+        let far = pc.at("Desktop/../../far.txt").display().to_string();
+        for from in ["\\\\server\\share\\a.txt", "a.txt", "..\\a.txt", "", "C:", &far, "Q:\\a.txt"] {
+            fs::write(pc.at("records/1.tidy"), format!("{HEADER}\r\nfrom\t{from}\t{to}\r\n")).unwrap();
+            pc.undo();
+            // at worst it is on the desktop
+            let there = [pc.at("Workspace/a.txt"), pc.at("Desktop/a.txt"), pc.at("Desktop/far.txt")];
+            let at = there.iter().find(|p| p.is_file()).unwrap_or_else(|| panic!("{from}"));
+            fs::rename(at, pc.at("Workspace/a.txt")).unwrap();
+        }
+        // places in the network are not even asked for: that would take seconds, and sign this user in there
+        let start = std::time::Instant::now();
+        let far = "\\\\192.0.2.1\\share\\a.txt";
+        let lines = format!("{HEADER}\r\nmove\ta.txt\t{far}\r\nfrom\t{to}\t{far}\r\nmade\t{far}\r\n");
+        fs::write(pc.at("records/1.tidy"), lines).unwrap();
+        assert_eq!(pc.undo().moved, 0);
+        assert!(start.elapsed().as_secs() < 2);
+    }
+
+    #[test]
+    fn a_day_of_tidying_by_itself_is_one_record() {
+        let pc = Pc::new();
+        let by_itself = || {
+            let (desk, shared) = (pc.at("Desktop"), pc.at("Shared"));
+            let (ws, records) = (pc.at("Workspace"), pc.at("records"));
+            run(&pc.scan(), &|_| true, (&desk, &shared), &ws, &records, true, &mut |_, _| {}).unwrap()
+        };
+        let records = || open_records(&pc.at("records"));
+        pc.file("Desktop/a.txt");
+        by_itself();
+        pc.file("Desktop/b.txt");
+        // the power went out in the middle of a line
+        File::options().append(true).open(&records()[0]).unwrap().write_all(b"move\tb.t").unwrap();
+        by_itself();
+        assert_eq!(records().len(), 1);
+        // nothing can move: the record is as it was
+        let text = fs::read_to_string(&records()[0]).unwrap();
+        let open = File::options().read(true).share_mode(1).open(pc.file("Desktop/c.txt")).unwrap();
+        assert_eq!(by_itself().moved, 0);
+        assert_eq!(fs::read_to_string(&records()[0]).unwrap(), text);
+        drop(open);
+        // what somebody does in between has a record of its own, and is undone first
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        pc.tidy(&pc.scan(), &|_| true);
+        assert_eq!(records().len(), 2);
+        assert_eq!(pc.undo().moved, 1);
+        assert_eq!(pc.undo().moved, 2);
+        assert_eq!(pc.tree("Desktop"), ["a.txt=Desktop/a.txt", "b.txt=Desktop/b.txt", "c.txt=Desktop/c.txt"]);
+        assert!(records().is_empty());
     }
 
     #[test]

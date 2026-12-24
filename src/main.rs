@@ -14,14 +14,17 @@
 //! | `--undo --quiet`      | put the last tidied files back                                   |
 //! | `--start`             | used at sign-in: start what is switched on                       |
 //! | `--bar`, `--wallpaper`| one part (started by Deskslab itself)                            |
-//! | `--check`             | ask GitHub for the latest version, if switched on and it is time |
+//! | `--check`             | ask GitHub for the latest version, if switched on and it is time; `start` or `now` behind it means sooner |
+//! | `--auto`              | move new things into the Workspace, if switched on (started by the side bar) |
 //! | `--draw`, `--shot`    | pictures of the wallpapers and pages, for the documentation      |
 //!
 //! Quiet commands end with exit code 0 when all went well, 1 when not; the log file has the details.
 
 #![windows_subsystem = "windows"]
 
+mod auto;
 mod bar;
+mod drop;
 mod gfx;
 mod guide;
 mod log;
@@ -32,6 +35,7 @@ mod shell;
 mod style;
 mod tidy;
 mod update;
+mod usage;
 mod wall;
 mod window;
 
@@ -58,7 +62,8 @@ fn main() {
         Some("--start") => setup::start_all().map_err(|e| e.message()),
         Some("--bar") => bar::main().map_err(|e| e.message()),
         Some("--wallpaper") => wall::main(&args).map_err(|e| e.message()),
-        Some("--check") => update::main(),
+        Some("--check") => update::main(args.get(1).map_or("", String::as_str)),
+        Some("--auto") => auto::main(),
         Some("--install") if has("--quiet") => install(!has("--no-tidy")),
         Some("--uninstall") if has("--quiet") => problems(setup::uninstall(has("--files-back"), &mut |_| {})),
         Some("--tidy") if has("--quiet") => tidy(),
@@ -101,7 +106,7 @@ fn tidy() -> Outcome {
     let w = Settings::load().workspace;
     let plan = scan(&w)?;
     tidy::make_workspace(&w).map_err(|e| e.to_string())?;
-    setup::tidy_now(&plan, &Kind::ALL, &w, &mut |_, _| {}).map(|_| ()).map_err(|e| e.to_string())
+    setup::tidy_now(&plan, &Settings::load().kinds(), &w, &mut |_, _| {}).map(|_| ()).map_err(|e| e.to_string())
 }
 
 fn undo() -> Outcome {
@@ -121,11 +126,11 @@ fn draw(a: &[String]) -> Outcome {
     wall::draw_files(scene, Path::new(file), w, h, n(4, 0.0), frames, n(6, 1.0 / 24.0)).map_err(|e| e.message())
 }
 
-/// `--shot PAGE FILE [SCALE]`, or `--shot bar FILE [FOLDER] [SEARCH]`
+/// `--shot PAGE FILE [SCALE]`, or `--shot bar FILE [FOLDER, or cpu, gpu, ram, battery] [SEARCH]`
 fn shot(a: &[String]) -> Outcome {
     let [page, file, ..] = a else { return Err("--shot PAGE FILE [SCALE]".into()) };
     let img = if page == "bar" {
-        bar::shot(a.get(2).and_then(|v| v.parse().ok()), a.get(3).map_or("", String::as_str))
+        bar::shot(a.get(2).map_or("", String::as_str), a.get(3).map_or("", String::as_str))
     } else {
         window::shot(page, a.get(2).and_then(|v| v.parse().ok()).unwrap_or(1.0f32).clamp(0.5, 4.0))
     };

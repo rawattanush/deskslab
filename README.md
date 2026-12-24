@@ -11,8 +11,9 @@
 
 ## What it does
 
-**Side bar.** Push the mouse against the left edge of the screen. Your folders, a search for apps and files, and the
-wallpapers slide in; move away and they are gone.
+**Side bar.** Push the mouse against the left edge of the screen. Your folders, a search for apps and files, the
+wallpapers and how busy your PC is slide in; move away and they are gone. Drag a file to the edge and drop it on a
+folder to put it there.
 
 **Live wallpapers.** Sixteen come with it, each with motion of its own, and you can add your own pictures. The side bar
 takes on the colours of the one you choose. They draw only while you can see the desktop.
@@ -20,7 +21,8 @@ takes on the colours of the one you choose. They draw only while you can see the
 ![Four of the wallpapers moving](docs/motion.webp)
 
 **A tidy desktop.** Files on the desktop move into a `Workspace` folder, sorted into documents, images, projects and so on.
-You see the whole list first. Nothing is deleted or overwritten, and one click puts everything back.
+You see the whole list first. Nothing is deleted or overwritten, and one click puts everything back. If you like, Deskslab
+keeps it that way: new things move by themselves once you have left them alone for ten minutes.
 
 ![The list of what will move](docs/tidy.jpg)
 
@@ -48,8 +50,10 @@ Measured on a laptop with a Ryzen 7 8840HS and its built-in graphics, at 1920 ×
 
 | | Processor | Graphics | Memory in use |
 |---|---|---|---|
-| Desktop in view | 0 to 2 % of one core | 4 to 8 % | about 7 MB |
-| Something maximised in front | 0 % | 0 % | about 7 MB |
+| Live wallpaper, desktop in view | 0 to 2 % of one core | 4 to 8 % | about 7 MB |
+| Live wallpaper, something maximised in front | 0 % | 0 % | about 7 MB |
+| Side bar, out of sight | 0.3 % of one core | not measured | about 30 MB |
+| Side bar, open | 1 to 3 % of one core | not measured | about 35 MB |
 
 It is written in Rust and draws with Windows' own Direct2D and Direct3D. There is no browser inside.
 

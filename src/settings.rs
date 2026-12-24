@@ -1,6 +1,7 @@
 //! The few choices Deskslab remembers: a plain `name=value` file that can be read and edited by hand.
 
 use crate::paths::paths;
+use crate::tidy::Kind;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -10,8 +11,12 @@ pub struct Settings {
     pub autostart: bool,
     /// Keep the side bar on screen instead of sliding away.
     pub pinned: bool,
-    /// Ask GitHub once a day for the latest version. `None`: nobody has chosen yet, which counts as no.
+    /// Ask GitHub for the latest version now and then. `None`: nobody has chosen yet, which counts as no.
     pub updates: Option<bool>,
+    /// New things on the desktop move into the Workspace by themselves.
+    pub auto: bool,
+    /// Kinds of things that tidying leaves on the desktop.
+    pub leave: Vec<Kind>,
     pub scene: String,
     pub workspace: PathBuf,
 }
@@ -24,6 +29,8 @@ impl Default for Settings {
             autostart: true,
             pinned: false,
             updates: None,
+            auto: false,
+            leave: vec![],
             scene: "horizon".into(),
             workspace: PathBuf::new(),
         }
@@ -50,6 +57,10 @@ impl Settings {
                 "autostart" => s.autostart = on,
                 "pinned" => s.pinned = on,
                 "updates" => s.updates = Some(on),
+                "auto" => s.auto = on,
+                "leave" => {
+                    s.leave = v.split(',').filter_map(|n| Kind::ALL.into_iter().find(|k| k.key() == n)).collect()
+                }
                 "scene" if is_key(v) => s.scene = v.into(),
                 "workspace" if Path::new(v).is_absolute() => s.workspace = v.into(),
                 _ => {}
@@ -61,12 +72,14 @@ impl Settings {
     fn text(&self) -> String {
         let f = |b: bool| b as u8;
         let updates = self.updates.map(|on| format!("updates={}\r\n", f(on))).unwrap_or_default();
+        let leave = self.leave.iter().map(|k| k.key()).collect::<Vec<_>>().join(",");
         format!(
-            "bar={}\r\nwallpaper={}\r\nautostart={}\r\npinned={}\r\n{updates}scene={}\r\nworkspace={}\r\n",
+            "bar={}\r\nwallpaper={}\r\nautostart={}\r\npinned={}\r\n{updates}auto={}\r\nleave={leave}\r\nscene={}\r\nworkspace={}\r\n",
             f(self.bar),
             f(self.wallpaper),
             f(self.autostart),
             f(self.pinned),
+            f(self.auto),
             self.scene,
             self.workspace.display()
         )
@@ -75,6 +88,11 @@ impl Settings {
     /// Only a clear yes lets Deskslab go online.
     pub fn wants_updates(&self) -> bool {
         self.updates == Some(true)
+    }
+
+    /// The kinds of things that tidying moves.
+    pub fn kinds(&self) -> Vec<Kind> {
+        Kind::ALL.into_iter().filter(|k| !self.leave.contains(k)).collect()
     }
 
     /// Written beside the old file and swapped in, so a power cut can't leave half a file.
@@ -114,10 +132,13 @@ mod tests {
             autostart: false,
             pinned: true,
             updates: Some(false),
+            auto: true,
+            leave: vec![Kind::Projects, Kind::Shortcuts],
             scene: "aurora".into(),
             workspace: "C:\\Users\\Zoë\\Workspace".into(),
         };
         assert_eq!(Settings::parse(&s.text()), s);
+        assert_eq!(s.kinds().len(), Kind::ALL.len() - 2);
     }
 
     #[test]
@@ -137,7 +158,9 @@ mod tests {
 
     #[test]
     fn damaged_files_fall_back_to_safe_values() {
-        let s = Settings::parse("scene=..\\..\\evil\nworkspace=relative\\path\nnonsense\n=\nbar");
+        let s = Settings::parse(
+            "scene=..\\..\\evil\nworkspace=relative\\path\nnonsense\n=\nbar\nauto=yes\nleave=everything,,",
+        );
         assert_eq!(s, Settings::default());
     }
 }
