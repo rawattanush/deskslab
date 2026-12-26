@@ -65,9 +65,11 @@ fn places(workspace: &Path) -> Vec<Entry> {
     ]
 }
 
-const USE: [(&str, &str); 11] = [
+const USE: [(&str, &str); 13] = [
     ("OPEN THE SIDE BAR", "Push the mouse against the left edge of the screen. The bar slides in, and away again when you leave it."),
+    ("USE THE KEYBOARD", "Ctrl+Alt+K opens and closes the side bar, wherever you are. Type to search, or go through it with the arrow keys and Tab; Enter opens, Ctrl+C copies the path, the menu key does what a right-click does, Esc closes. Right-click the top of the side bar and choose Shortcut for other keys, or for none."),
     ("LOOK INSIDE A FOLDER", "Click its name to see what is in it, then click a file to open it. Right-click a folder to open it in Explorer, or a file to show it there. This PC and the Recycle Bin are below the folders."),
+    ("COPY WHERE A FOLDER IS", "Click the small icon with two sheets beside a folder, or beside Workspace at the top. Its path is copied: paste it into Explorer, a program or a message."),
     ("FIND WHAT IS NEW", "A dot beside a folder means that something has arrived there. Open the folder in the side bar and it goes. With the desktop icons hidden, that is where a new folder or file on the desktop shows up: under Desktop."),
     ("PUT SOMETHING IN A FOLDER", "Drag it to the left edge of the screen, wait for the side bar, and drop it on the folder. It is moved, not copied."),
     ("SEE HOW BUSY THE PC IS", "Processor, graphics chip, memory and battery are under the date. Click a number to see which programs use most of it; right-click for Task Manager."),

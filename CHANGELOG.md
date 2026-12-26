@@ -16,6 +16,12 @@ Versions follow [semantic versioning](https://semver.org).
 - What's new, a new page, shows after an update what has changed since the version you had. It is on the first page of the
   window, too
 
+### Side bar
+
+- Keyboard control: `Ctrl+Alt+K` opens the side bar, ready to search. Arrow keys, Tab, Enter and Esc do the rest, and
+  `Ctrl+C` copies a path. The shortcut can be changed or switched off with a right-click on the top of the bar
+- An icon beside every folder copies its path with one click
+
 ## 1.2.0 - 2026-12-24
 
 A desktop with nothing on it but the wallpaper, a side bar that does more, and three new wallpapers.

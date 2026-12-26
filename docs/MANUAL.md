@@ -65,11 +65,12 @@ Rename or add folders as you like. The side bar shows whatever is there; a numbe
 
 | To | Do this |
 |---|---|
-| open it | push the mouse against the left edge of the main screen |
+| open it | push the mouse against the left edge of the main screen, or press `Ctrl+Alt+K` |
 | see what is in a folder | click its name; click again to close it |
 | open a file | click it |
 | open a folder in Explorer | right-click it, or click the small arrow that appears on it |
 | show a file in Explorer | right-click it |
+| copy the path of a folder | click the icon with two sheets beside it; the one at the top is for the Workspace |
 | open **This PC** or the **Recycle Bin** | click it, below your folders |
 | see what is new | look for the dot beside a folder; it goes once you have opened that folder here |
 | put something in a folder | drag it to the left edge of the screen, wait for the bar, and drop it on the folder |
@@ -83,6 +84,23 @@ Rename or add folders as you like. The side bar shows whatever is there; a numbe
 | show or hide the desktop icons | right-click the top and choose **Show desktop icons** |
 | open settings | right-click the top and choose **Settings** |
 | close it until you sign in again | right-click the top and choose **Close until next sign-in** |
+
+**With the keyboard:** `Ctrl+Alt+K` opens the bar with the cursor in the search field, and closes it again.
+
+| Key | What it does |
+|---|---|
+| letters | search, wherever you are on the bar |
+| `↑` `↓` `Page Up` `Page Down` `Home` `End` | go from line to line |
+| `→` `←` | open and close a folder, or go to what is beside it |
+| `Tab` `Shift+Tab` | go to the next part: the numbers, search, your folders, the system folders, wallpapers |
+| `Enter` | open what is lit |
+| `Ctrl+C` | copy the path of the folder or file |
+| the menu key or `Shift+F10` | what a right-click does |
+| `Esc` | clear the search, then close; you can go on typing where you were |
+
+To use other keys or none, right-click the top and choose **Shortcut**. If another program already has the shortcut, it says
+so there. Deskslab learns from Windows only that this shortcut was pressed; it does not see what you type elsewhere. In
+games and presentations the shortcut does nothing.
 
 What you drop is moved, not copied, and only within one drive: use Explorer for a USB stick or another disk. With `Ctrl` held
 down, or from a program that only gives out copies, nothing happens.
@@ -154,6 +172,9 @@ Files are moved, not copied, and each move is written down before it happens. A 
 latest version from this project's releases on GitHub, checks that it is genuine, installs it and starts again. It does not
 matter how many versions you have skipped. Your settings, your Workspace as you have arranged it, and everything on your
 desktop stay as they are. What the old version leaves behind, the program and the wallpapers it drew, is deleted.
+
+At the end, **What's new** shows what has changed since the version you had, also when you have skipped some. You can read it
+again at any time: it is on the first page of Deskslab's window.
 
 You can close the window while it is downloading; then nothing changes. If an update can't be finished, the window says
 why, and the version you have goes on as before.

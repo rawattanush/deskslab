@@ -1,5 +1,6 @@
 //! The few choices Deskslab remembers: a plain `name=value` file that can be read and edited by hand.
 
+use crate::keys;
 use crate::paths::paths;
 use crate::setup::Turn;
 use crate::tidy::Kind;
@@ -34,6 +35,8 @@ pub struct Settings {
     /// New things on the desktop move into the Workspace by themselves.
     pub auto: bool,
     pub icons: Icons,
+    /// The shortcut that opens the side bar, one of `keys::KEYS`. `None`: switched off.
+    pub keys: Option<usize>,
     /// Kinds of things that tidying leaves on the desktop.
     pub leave: Vec<Kind>,
     pub scene: String,
@@ -50,6 +53,7 @@ impl Default for Settings {
             updates: None,
             auto: false,
             icons: Icons::Untouched,
+            keys: Some(0),
             leave: vec![],
             scene: "horizon".into(),
             workspace: PathBuf::new(),
@@ -79,6 +83,7 @@ impl Settings {
                 "updates" => s.updates = Some(on),
                 "auto" => s.auto = on,
                 "icons" => s.icons = Icons::ALL.iter().find(|i| i.1 == v).map(|i| i.0).unwrap_or_default(),
+                "keys" => s.keys = keys::by_name(v),
                 "leave" => {
                     s.leave = v.split(',').filter_map(|n| Kind::ALL.into_iter().find(|k| k.key() == n)).collect()
                 }
@@ -96,12 +101,13 @@ impl Settings {
         let icons = Icons::ALL.iter().find(|i| i.0 == self.icons).map_or("", |i| i.1);
         let leave = self.leave.iter().map(|k| k.key()).collect::<Vec<_>>().join(",");
         format!(
-            "bar={}\r\nwallpaper={}\r\nautostart={}\r\npinned={}\r\n{updates}auto={}\r\nicons={icons}\r\nleave={leave}\r\nscene={}\r\nworkspace={}\r\n",
+            "bar={}\r\nwallpaper={}\r\nautostart={}\r\npinned={}\r\n{updates}auto={}\r\nicons={icons}\r\nkeys={}\r\nleave={leave}\r\nscene={}\r\nworkspace={}\r\n",
             f(self.bar),
             f(self.wallpaper),
             f(self.autostart),
             f(self.pinned),
             f(self.auto),
+            keys::name(self.keys),
             self.scene,
             self.workspace.display()
         )
@@ -158,11 +164,14 @@ mod tests {
             updates: Some(false),
             auto: true,
             icons: Icons::Resting,
+            keys: Some(2),
             leave: vec![Kind::Projects, Kind::Shortcuts],
             scene: "aurora".into(),
             workspace: "C:\\Users\\Zoë\\Workspace".into(),
         };
         assert_eq!(Settings::parse(&s.text()), s);
+        let off = Settings { keys: None, ..s.clone() };
+        assert_eq!(Settings::parse(&off.text()), off);
         assert_eq!(s.kinds().len(), Kind::ALL.len() - 2);
     }
 
@@ -184,7 +193,7 @@ mod tests {
     #[test]
     fn damaged_files_fall_back_to_safe_values() {
         let s = Settings::parse(
-            "scene=..\\..\\evil\nworkspace=relative\\path\nnonsense\n=\nbar\nauto=yes\nicons=gone\nleave=everything,,",
+            "scene=..\\..\\evil\nworkspace=relative\\path\nnonsense\n=\nbar\nauto=yes\nicons=gone\nkeys=Alt+F4\nleave=everything,,",
         );
         assert_eq!(s, Settings::default());
     }

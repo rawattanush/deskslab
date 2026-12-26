@@ -29,6 +29,8 @@ the switch.
   read what is inside your documents.
 - The names of files in the first four levels of folders on the desktop, to tell a code project or a program from an
   ordinary folder.
+- The keyboard: Windows tells Deskslab when its own shortcut is pressed. It sees no other key, except what you type into
+  the side bar itself. It puts a path on the clipboard when you ask for it, and never reads what is there.
 - Shortcuts, and which programs are running, so that nothing in use is moved; and whether the PC has other
   users, who may need the shortcuts you share.
 - How busy the processor, graphics chip, memory and battery are, and, when you click one of these numbers in the side

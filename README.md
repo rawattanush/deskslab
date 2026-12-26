@@ -14,7 +14,7 @@
 
 **Side bar.** Push the mouse against the left edge of the screen. Your folders, a search for apps and files, the
 wallpapers and how busy your PC is slide in; move away and they are gone. Drag a file to the edge and drop it on a
-folder to put it there.
+folder to put it there. `Ctrl+Alt+K` opens it for the keyboard, and one click copies where a folder is.
 
 **Nothing but the wallpaper.** Deskslab hides the desktop icons, unless you untick that during setup. Everything is still
 there, in the side bar, and a dot shows where something new has arrived. The icons come back when you switch the bar off.

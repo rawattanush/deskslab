@@ -7,12 +7,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Security::{GetLengthSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO,
 };
 use windows::Win32::System::Com::*;
+use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::LibraryLoader::*;
+use windows::Win32::System::Memory::*;
+use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::ProcessStatus::EnumProcesses;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::*;
@@ -222,9 +226,19 @@ pub fn pick_picture(owner: HWND) -> Option<PathBuf> {
     }
 }
 
-pub fn bring_to_front(h: HWND) {
+/// Give a window the keyboard. Says whether that worked.
+pub fn bring_to_front(h: HWND) -> bool {
     unsafe {
-        let fg = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        // Windows allows it to a program that has just been clicked, or whose shortcut has just been pressed
+        let _ = SetForegroundWindow(h);
+        let front = GetForegroundWindow();
+        if front == h {
+            return true;
+        }
+        if IsHungAppWindow(front).as_bool() {
+            return false; // tied to that one, this window would hang with it
+        }
+        let fg = GetWindowThreadProcessId(front, None);
         let me = GetCurrentThreadId();
         let attach = fg != 0 && fg != me;
         if attach {
@@ -235,7 +249,71 @@ pub fn bring_to_front(h: HWND) {
         if attach {
             let _ = AttachThreadInput(fg, me, false);
         }
+        GetForegroundWindow() == h
     }
+}
+
+/// The window that has the keyboard.
+pub fn front() -> HWND {
+    unsafe { GetForegroundWindow() }
+}
+
+/// `me` no longer needs the keyboard: it goes back to the window it came from or, if that is gone, to the desktop. When
+/// something else has come to the front meanwhile, that is left alone.
+pub fn give_back(me: HWND, to: HWND) {
+    unsafe {
+        let _ = EndMenu();
+        if GetForegroundWindow() != me {
+            return;
+        }
+        let mut cloaked = 0u32; // Start and Search hide like this once somebody else has the keyboard
+        let _ = DwmGetWindowAttribute(to, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut c_void, 4);
+        let there = IsWindow(to).as_bool() && IsWindowVisible(to).as_bool() && !IsIconic(to).as_bool() && cloaked == 0;
+        let mut class = [0u16; 32];
+        let n = GetClassNameW(to, &mut class) as usize;
+        // the taskbar would stay up as long as it has it
+        let taskbar = String::from_utf16_lossy(&class[..n]) == "Shell_TrayWnd";
+        if there && to != me && !taskbar && SetForegroundWindow(to).as_bool() {
+            return;
+        }
+        if let Ok(desk) = FindWindowW(w!("Progman"), None) {
+            let _ = SetForegroundWindow(desk);
+        }
+    }
+}
+
+/// Put text on the clipboard. Says whether that worked: another program may be holding it.
+pub fn copy_text(owner: HWND, text: &str) -> bool {
+    let text: Vec<u16> = text.encode_utf16().filter(|&c| c != 0).chain([0]).collect();
+    let mut open = false;
+    for i in 0..20 {
+        if i > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        open = unsafe { OpenClipboard(owner) }.is_ok();
+        if open {
+            break;
+        }
+    }
+    if !open {
+        return false;
+    }
+    let put = || unsafe {
+        let m = GlobalAlloc(GMEM_MOVEABLE, text.len() * 2).ok()?;
+        let to = GlobalLock(m) as *mut u16;
+        if !to.is_null() {
+            std::ptr::copy_nonoverlapping(text.as_ptr(), to, text.len());
+            let _ = GlobalUnlock(m);
+            if EmptyClipboard().is_ok() && SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(m.0)).is_ok() {
+                return Some(()); // now it belongs to Windows
+            }
+        }
+        let _ = GlobalFree(m);
+        None
+    };
+    let done = put().is_some();
+    let _ = unsafe { CloseClipboard() };
+    done
 }
 
 // ------------------------------------------------------------------ the icons on the desktop
@@ -325,6 +403,22 @@ pub fn game_running() -> bool {
         let mut ci = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
         GetCursorInfo(&mut ci).is_ok() && ci.flags.0 == 0
     }
+}
+
+/// The same for the shortcut: many programs hide the pointer while somebody types, so that alone does not make a game.
+pub fn game_in_front() -> bool {
+    let quiet = unsafe { SHQueryUserNotificationState() };
+    let exclusive = matches!(quiet, Ok(q) if q == QUNS_RUNNING_D3D_FULL_SCREEN || q == QUNS_PRESENTATION_MODE);
+    exclusive || game_running() && fills_the_screen(front())
+}
+
+/// Does this window cover all of the main screen? The desktop itself does not count.
+fn fills_the_screen(h: HWND) -> bool {
+    let (mut r, mut class) = (RECT::default(), [0u16; 32]);
+    let (n, ok) = unsafe { (GetClassNameW(h, &mut class) as usize, GetWindowRect(h, &mut r).is_ok()) };
+    let desktop = ["Progman", "WorkerW"].contains(&String::from_utf16_lossy(&class[..n]).as_str());
+    let (w, h) = screen();
+    ok && !desktop && r.left <= 0 && r.top <= 0 && r.right >= w && r.bottom >= h
 }
 
 pub fn screen() -> (i32, i32) {

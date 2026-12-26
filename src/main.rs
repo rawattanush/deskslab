@@ -30,6 +30,7 @@ mod bar;
 mod drop;
 mod gfx;
 mod guide;
+mod keys;
 mod log;
 mod news;
 mod paths;

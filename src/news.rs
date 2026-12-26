@@ -38,12 +38,24 @@ pub const RELEASES: &[Release] = &[
                 "Press Update now, and Deskslab gets the latest version, checks that it is genuine, installs it and starts again. It never does so without that press."
             ),
             new!(
+                "KEYBOARD CONTROL",
+                "keys",
+                "Ctrl+Alt+K opens the side bar, ready to search. Arrow keys and Tab go through it, Enter opens, Esc closes. Other keys: right-click its top."
+            ),
+            new!(
+                "COPY WHERE A FOLDER IS",
+                "copy",
+                "The small icon beside every folder copies its path with one click, to paste into Explorer, a program or a message."
+            ),
+            new!(
                 "WHAT'S NEW",
                 "whats-new",
                 "After an update, this page shows what has changed since the version you had. It is on the first page of Deskslab, too."
             ),
         ],
-        fixes: &["When an update can't be finished, the version you have stays and keeps running."],
+        fixes: &[
+            "When an update can't be finished, the version you have stays and keeps running.",
+        ],
     },
     Release {
         version: Version::new(1, 2, 0),
