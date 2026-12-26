@@ -5,8 +5,8 @@ float3 gaze(float3 c, float2 q, float2 g) {
 }
 
 float3 at(float2 p) {
-    float w = m3(p).a, x = fmod(t, 21); float2 d = 0;
-    d += w * (0.35 + noise(float2(t * 0.35, p.x / 700))) * float2(2.2 * sin(t * 1.3 + p.x / 90 + p.y / 130), 1.4 * sin(t * 1.7 + p.x / 70)); // leaves
+    float w = m3(p).a, x = fmod(t, period(21)); float2 d = 0;
+    d += w * (0.35 + drift(float2(0, p.x / 700), float2(0.35, 0))) * float2(2.2 * sin(t * swing(1.3) + p.x / 90 + p.y / 130), 1.4 * sin(t * swing(1.7) + p.x / 70)); // leaves
     // the white cat tilts its head towards the black one, holds, and straightens up
     float tilt = smoothstep(5.4, 6.1, x) - smoothstep(9.6, 10.5, x);
     d += turn(p, float2(1245, 770), float2(1245, 640), float2(1245, 600), 185, 285, -0.034 * tilt) * (1 - smoothstep(705, 775, p.y));

@@ -18,7 +18,7 @@ float3 scene(float2 px) {
     float3 c = plain(q);
     float3 m = M1.SampleLevel(S, q / isz, 0).rgb;
     if (m.r <= 0.004) return c;
-    float s = t * (0.35 + 0.5 * m.b), h = m.g * 61;
-    float wave = noise(float2(s, h)) * 0.7 + noise(float2(s * 2.7, h + 9)) * 0.3; // slow and uneven, like a real lamp
+    float pace = 0.35 + 0.5 * m.b, h = m.g * 61;
+    float wave = drift(float2(0, h), float2(pace, 0)) * 0.7 + drift(float2(0, h + 9), float2(pace * 2.7, 0)) * 0.3; // slow and uneven, like a real lamp
     return c * (1 + m.r * (wave - 0.5) * 0.62);
 }

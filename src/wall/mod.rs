@@ -866,15 +866,16 @@ mod tests {
         }
     }
 
-    /// Every scene compiles, shows something, moves, and gives the same picture for the same moment. Drawn by the
-    /// processor, so this also runs where there is no graphics chip.
+    /// Every scene compiles, shows something, moves, gives the same picture for the same moment, and does not jump when
+    /// its clock starts again (gpu.rs). Drawn by the processor, so this also runs where there is no graphics chip.
     #[test]
     fn every_scene_draws_and_moves() {
+        const END: f64 = 7199.9999; // the last moment before that: as a 32-bit number it is 7200
         shell::com(|| {
             let d = Device::software().unwrap();
             for s in scenes::BUILT_IN.iter().filter(|s| s.key != scenes::HORIZON) {
                 let mut v = vec![];
-                draw(&d, s.key, 480, 300, &[0.0, 9.3, 0.0], &mut |_, i| {
+                draw(&d, s.key, 480, 300, &[0.0, 9.3, 0.0, END], &mut |_, i| {
                     v.push(i.px);
                     Ok(())
                 })
@@ -883,6 +884,12 @@ mod tests {
                 assert!(most - least > 60, "{} is almost one colour", s.key);
                 assert!(v[0].iter().zip(&v[1]).any(|(a, b)| a.abs_diff(*b) > 12), "{} does not move", s.key);
                 assert!(v[0] == v[2], "{} differs from itself", s.key);
+                let mut tiles = [0; 24 * 15]; // of 20 x 20 pixels: what jumps may be small
+                for (i, (a, b)) in v[0].iter().zip(&v[3]).enumerate() {
+                    tiles[i / (480 * 4 * 20) * 24 + i / (4 * 20) % 24] += a.abs_diff(*b) as u32;
+                }
+                let jump = tiles.iter().max().unwrap() / (20 * 20 * 3);
+                assert!(jump < 2, "{} jumps when its clock starts again: {jump}", s.key);
             }
         });
     }

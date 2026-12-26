@@ -54,6 +54,7 @@ pub const RELEASES: &[Release] = &[
             ),
         ],
         fixes: &[
+            "Wallpapers now run on smoothly. Until now, most of them jumped once every two hours.",
             "When an update can't be finished, the version you have stays and keeps running.",
         ],
     },

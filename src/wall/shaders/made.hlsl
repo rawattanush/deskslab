@@ -23,9 +23,7 @@ float3 picc(float2 p) { return sharp(M0, p).rgb; }
 // where nothing moves: the plain pixel, or a crisp enlargement on screens larger than the picture
 float3 pic(float2 p) { return map.x < 0.999 ? picc(p) : M0.SampleLevel(S, p / isz, 0).rgb; }
 
-float fbm(float2 p) { return fbm(p, 4); }
-
-// For motion that repeats exactly every 3600 s. The clock starts again every 7200 s, and with these nothing jumps then.
+// Two more for motion that comes round (see LOOP), counted in an hour.
 // Noise that repeats every 64 cells: move it by whole multiples of ST per second.
 static const float ST = 64.0 / 3600;
 float lnoise(float2 p) {
@@ -34,13 +32,6 @@ float lnoise(float2 p) {
 }
 float osc(float n, float ph) { return sin(TAU * frac(t * n / 3600) + ph); } // a swing that comes n times an hour; n is a whole number
 
-// the web of light that waves throw on what is under them: thin bright lines, 0..1
-float caustic(float2 p, float speed) {
-    float2 q = mul(float2x2(0.8, 0.6, -0.6, 0.8), p), r = mul(float2x2(0.35, -0.94, 0.94, 0.35), p);
-    float2 w = float2(noise(p * 0.7 + t * speed * 0.5), noise(p * 0.7 + 31 - t * speed * 0.4)) * 1.3;
-    float a = noise(q + w + float2(t * speed, 0)), b = noise(r - w + float2(0, t * speed * 0.8) + 11);
-    return pow(saturate(1 - 2.6 * abs(a - b)), 7);
-}
 // light running along lines: q holds two pairs of quarter-phase patterns (0.5 = nothing), periods in seconds
 float run(float4 q, float per1, float per2) {
     q = (q - 128.0 / 255.0) * 2;
@@ -49,14 +40,14 @@ float run(float4 q, float per1, float per2) {
 }
 // small things carried by the wind, one per cell at most, tumbling as they go
 float3 petals(float3 c, float2 p, float cell, float2 wind, float size, float seed, float soft, float3 dark, float3 light) {
-    float2 q = p - wind * t; float2 id = floor(q / cell);
+    float2 n = round(wind * LOOP / cell), q = p / cell - n * (t / LOOP), id = floor(q), o = (q - id - 0.5) * cell; id = wrapped(id, max(abs(n), 1)); // the same ones come back
     if (hash(id + seed) > 0.34) return c;
     float h1 = hash(id + seed + 5.3), h2 = hash(id * 1.7 + seed + 3.1), h3 = hash(id * 2.3 + seed + 7.7);
-    float2 o = (q / cell - id - 0.5) * cell - (float2(h2, h3) - 0.5) * cell * 0.4;
-    o.x += sin(t * (0.6 + h2) + h3 * 6.3) * cell * 0.12;
-    float a = t * (0.5 + h3) + h2 * 6.3, s = sin(a), k = cos(a);
+    o -= (float2(h2, h3) - 0.5) * cell * 0.4;
+    o.x += sin(t * swing(0.6 + h2) + h3 * 6.3) * cell * 0.12;
+    float a = t * swing(0.5 + h3) + h2 * 6.3, s = sin(a), k = cos(a);
     o = float2(o.x * k - o.y * s, o.x * s + o.y * k);
-    float w = 0.35 + 0.65 * abs(cos(t * (0.9 + h2 * 0.8) + h1 * 40)); // turning edge-on and back
+    float w = 0.35 + 0.65 * abs(cos(t * swing(0.9 + h2 * 0.8) + h1 * 40)); // turning edge-on and back
     float d = length(o / float2(size, size * 0.62 * w)) + 0.25 * o.x / size;
     return lerp(c, lerp(dark, light, w), smoothstep(1, 1 - soft, d) * 0.9);
 }
@@ -68,7 +59,8 @@ float h1(float n) { return frac(sin(n * 127.1 + 3.7) * 43758.5453); }
 float lidp(float x, float a, float h, float o) { return x < 0 ? 0 : ramp(0, a, x) * (1 - ramp(a + h, a + h + o, x)); }
 // now and then: about every P seconds, never regular, sometimes twice in a row
 float blinks(float id, float P) {
-    float k = floor(t / P + h1(id)), x = (t / P + h1(id) - k) * P - h1(id * 7.3 + k) * (P - 1.6), s = h1(id * 3.1 + k * 1.7);
+    P = period(P); float k = floor(t / P + h1(id)), x = (t / P + h1(id) - k) * P; k = wrapped(k, round(LOOP / P)).x;
+    x -= h1(id * 7.3 + k) * (P - 1.6); float s = h1(id * 3.1 + k * 1.7);
     float slow = s > 0.78 ? 2.6 : 1; // a slow, contented one
     float L = lidp(x, 0.13 * slow, 0.07 * slow, 0.21 * slow);
     return s < 0.2 ? max(L, lidp(x - 0.5, 0.12, 0.05, 0.2)) : L;

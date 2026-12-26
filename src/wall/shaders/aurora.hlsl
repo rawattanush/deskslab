@@ -5,12 +5,15 @@
 static const float SHORE = 0.735; // the far shore, in screen heights from the top
 
 float4 n(float2 p, float lod) { return M1.SampleLevel(S, p, lod); }
+// How far something has gone in M1, which repeats after 1: this many whole rounds by the time the clock starts again.
+float2 gone(float2 rounds) { return frac(rounds * (t / LOOP)); }
 
 float4 soft(float4 pos : SV_Position) : SV_Target {
     float2 size = ceil(res / SOFT_SCALE); float w = size.x, h = size.y;
     float2 p = float2((pos.x - w * 0.5) / h, SHORE - pos.y / h);
     float up = max(p.y, -0.02) * 1.05 + 0.055;                 // the camera looks up a little
     float3 d = normalize(float3(p.x * 1.05, up, 1.0));
+    float2 bends = gone(float2(10, -5)), course = gone(float2(2, 0)), rays = gone(float2(45, 15)), gaps = gone(float2(-8, 0)) + float2(0, 0.2);
     float3 sum = 0;
     const int N = 64;
     for (int i = 0; i < N; i++) {
@@ -21,12 +24,12 @@ float4 soft(float4 pos : SV_Position) : SV_Target {
         float lod = max(0, log2(length(d.xz) / d.y * 0.105 * (2.7 * k + 0.25) / N * 512) + 0.6);
         float far = length(g);
         g += float2(0.31, 0.12);
-        float2 bend = n(g * 0.50 + float2(t * 0.0013, -t * 0.0008), lod - 1).rg - 0.5;
-        float2 q = g + bend * 0.50 + float2(t * 0.00045, 0);
-        float line_ = 1 - abs(2 * n(q * float2(0.42, 1.05), lod).b - 1);           // the curtain's course
+        float2 bend = n(g * 0.50 + bends, lod - 1).rg - 0.5;
+        float2 q = g + bend * 0.50;
+        float line_ = 1 - abs(2 * n(q * float2(0.42, 1.05) + course, lod).b - 1);  // the curtain's course
         float sheet = pow(saturate(line_), 20);
-        float ray = n(float2(q.x * 5.1 + q.y * 1.3 + t * 0.004, q.y * 4.0 - q.x + t * 0.0026), lod + 2.1).a; // rays along it
-        float patchy = (0.12 + 0.88 * smoothstep(0.30, 0.66, n(g * 0.36 + float2(-t * 0.0011, 0.2), lod - 1).g));
+        float ray = n(float2(q.x * 5.1 + q.y * 1.3, q.y * 4.0 - q.x) + rays, lod + 2.1).a; // rays along it
+        float patchy = (0.12 + 0.88 * smoothstep(0.30, 0.66, n(g * 0.36 + gaps, lod - 1).g));
         float edge = smoothstep(0, 0.045, k);                   // a crisp hem ...
         float tail = exp(-k * (3.1 + 2.4 * ray));               // ... and a long fade above it
         float e = sheet * (0.25 + 1.5 * ray * ray) * patchy * edge * tail * exp(-far * 1.05);
@@ -43,7 +46,7 @@ float3 sky(float2 p, float4 land, float2 id) {                 // p: screen heig
     float3 glow = SOFT.SampleLevel(S, uv, 4).rgb;
     float3 c = lerp(float3(0.0075, 0.019, 0.034), float3(0.0012, 0.0032, 0.0095), saturate(p.y * 1.7));
     c += glow * 0.10;
-    float tw = 0.72 + 0.28 * sin(t * (0.6 + 1.7 * hash(id)) + 40 * hash(id + 7));
+    float tw = 0.72 + 0.28 * sin(t * swing(0.6 + 1.7 * hash(id)) + 40 * hash(id + 7));
     float star = land.a * land.a * tw * smoothstep(0.0, 0.16, p.y);
     c += star * 1.5 * lerp(float3(0.72, 0.84, 1), float3(1, 0.88, 0.74), hash(id + 3)) * saturate(1 - dot(a, 0.5));
     return c + a;
@@ -69,8 +72,8 @@ float3 scene(float2 px) {
         // the lake: the same view upside down, broken by ripples that open out towards us
         float dist = 0.03 / (0.012 - p.y);
         float2 w = float2(p.x * dist * 9, dist * 26);
-        float r1 = noise(w * float2(1, 1) + float2(t * 0.10, t * 0.55)) - 0.5;
-        float r2 = noise(w * float2(2.3, 2.6) - float2(t * 0.14, -t * 0.80)) - 0.5;
+        float r1 = drift(w, float2(0.10, 0.55)) - 0.5;
+        float r2 = drift(w * float2(2.3, 2.6), float2(-0.14, 0.80)) - 0.5;
         float rip = (r1 + 0.6 * r2) * (0.004 + 0.055 * -p.y);
         float2 q = float2(p.x + rip * 0.35, -p.y * 0.96 + rip * 2.2);
         q.y = abs(q.y);

@@ -22,6 +22,11 @@ Versions follow [semantic versioning](https://semver.org).
   `Ctrl+C` copies a path. The shortcut can be changed or switched off with a right-click on the top of the bar
 - An icon beside every folder copies its path with one click
 
+### Wallpapers
+
+- Wallpapers no longer jump when they have been running for two hours. This affected 14 of the 19, and the small lights in
+  pictures you added
+
 ## 1.2.0 - 2026-12-24
 
 A desktop with nothing on it but the wallpaper, a side bar that does more, and three new wallpapers.

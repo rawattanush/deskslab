@@ -5,12 +5,14 @@ static const float PITCH = 1.0 / 104.0; // rows of dots per screen height
 // x: light 0..1, y: which fold, z: distance behind the fold's edge
 float3 fold(float2 p) {
     float2 q = mul(float2x2(0.906, 0.423, -0.423, 0.906), p);
-    float drift = t * 0.011;
-    float bend = (noise(q * float2(0.85, 0.7) + float2(drift, 3.1)) - 0.5) * 1.15
-               + (noise(q * float2(2.1, 1.3) + float2(7.7, -drift * 1.6)) - 0.5) * 0.34;
-    float s = q.y * 2.15 + bend + drift * 0.9;
+    float bend = (drift(q * float2(0.85, 0.7) + float2(0, 3.1), float2(0.011, 0)) - 0.5) * 1.15
+               + (drift(q * float2(2.1, 1.3) + float2(7.7, 0), float2(0, -0.0176)) - 0.5) * 0.34;
+    // FOLDS go by until the clock starts again: a multiple of 3, as every third one is orange. Each is turned by 2.4
+    // against the last, and the swings make up for that too.
+    const float FOLDS = 72, SWINGS = 91;
+    float s = q.y * 2.15 + bend + t * (FOLDS / LOOP);
     float f = frac(s), id = floor(s);
-    float wave = 0.5 + 0.5 * sin(q.x * 2.1 + id * 2.4 + bend * 3.0 + drift * 5);
+    float wave = 0.5 + 0.5 * sin(q.x * 2.1 + id * 2.4 + bend * 3.0 + t * ((SWINGS * TAU - FOLDS * 2.4) / LOOP));
     float light = pow(f, 2.6) * (0.16 + 0.74 * wave * wave);
     return float3(light, id, 1 - f);
 }
@@ -26,7 +28,7 @@ float3 scene(float2 px) {
     // dots from the nearest two rows can reach this pixel
     float row = floor(g.y);
     for (int k = 0; k < 2; k++) {
-        float r = row + k, odd = 0.5 * fmod(abs(r), 2);
+        float r = row + k, odd = frac(r * 0.5);
         float2 id = float2(round(g.x - odd) + odd, r);
         float2 at = id * float2(PITCH, PITCH * 0.8660254);
         float3 f = fold(at);

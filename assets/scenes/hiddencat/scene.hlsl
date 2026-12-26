@@ -5,8 +5,8 @@ float3 gaze(float3 c, float2 q, float2 g) {
 }
 
 float3 at(float2 p) {
-    float w = m3(p).a, x = fmod(t, 19), y = fmod(t + 6, 11); float2 d = 0;
-    d += w * (0.35 + noise(float2(t * 0.35, p.x / 700))) * float2(2.2 * sin(t * 1.3 + p.x / 90 + p.y / 130), 1.4 * sin(t * 1.7 + p.x / 70)); // leaves
+    float w = m3(p).a, x = fmod(t, period(19)); float2 d = 0;
+    d += w * (0.35 + drift(float2(0, p.x / 700), float2(0.35, 0))) * float2(2.2 * sin(t * swing(1.3) + p.x / 90 + p.y / 130), 1.4 * sin(t * swing(1.7) + p.x / 70)); // leaves
     float ear = 0.050 * wag(x - 5.2, 0.62) + 0.045 * wag(x - 14.6, 0.75);
     d += turn(p, float2(752, 392), float2(742, 330), float2(655, 130), 78, 140, ear);
     d += push(p, float2(997, 358), 26, 52, float2(0, -5 * abs(wag(x - 5.3, 0.8)) - 5 * abs(wag(x - 14.7, 0.9))));     // the leaf on its head hops along

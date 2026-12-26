@@ -16,7 +16,7 @@ float3 cars(float2 p) {
     for (int i = 0; i < 7; i++) {
         float h = hash(float2(i, 4.7));
         bool near = i < 4;                                     // coming towards us, or driving away
-        float f = frac(t / (17 + 12 * h) + i * 0.29 + h);
+        float f = frac(t / period(17 + 12 * h) + i * 0.29 + h);
         float z = near ? lerp(11, 0.55, f) : lerp(0.75, 12, f);
         float x = (near ? 0.42 : -0.36) + (h - 0.5) * 0.16;
         float show = smoothstep(0, 0.12, f) * smoothstep(1, near ? 0.98 : 0.8, f);
@@ -46,8 +46,8 @@ float wander(float y, float h) { return (sin(y * 21 + h * 40) * 0.55 + sin(y * 4
 // one running drop per column: xy lean, z drop, w wiped clear
 float4 running(float2 p, float wide, float every, float seed) {
     float col = floor(p.x / wide), h = hash(float2(col, seed));
-    float turn = t / (every * (0.7 + 0.8 * h)) + h * 9;
-    float f = frac(turn), g = hash(float2(col * 1.3 + 5, floor(turn) + seed));
+    float many = round(LOOP / (every * (0.7 + 0.8 * h))), turn = t * many / LOOP + h * 9; // drops until the clock starts again
+    float f = frac(turn), g = hash(float2(col * 1.3 + 5, wrapped(floor(turn), many).x + seed));
     float y = (f + 0.045 * sin(f * 19 + g * 6)) * 1.5 - 0.2;    // it sticks, then slides
     float x = (col + 0.5 + (g - 0.5) * 0.45) * wide;
     float r = wide * (0.085 + 0.055 * g);
