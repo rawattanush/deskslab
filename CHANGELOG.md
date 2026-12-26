@@ -2,7 +2,9 @@
 
 Versions follow [semantic versioning](https://semver.org).
 
-## 1.3.0 - not published yet
+## 1.3.0 - 2026-12-26
+
+One press to update, keyboard control for the side bar, and wallpapers that no longer jump.
 
 ### Updates
 
