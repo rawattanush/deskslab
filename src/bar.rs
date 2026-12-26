@@ -379,6 +379,12 @@ fn stamp(p: PathBuf) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
+/// Of everything that tells the bar about a change: the settings, the pictures, the Workspace, a new version.
+fn stamps(workspace: &Path) -> [Option<SystemTime>; 4] {
+    let d = &paths().data;
+    [stamp(d.join("settings.ini")), stamp(d.join("pictures")), stamp(workspace.into()), stamp(update::file())]
+}
+
 /// Scaling of the main screen.
 fn scale() -> f32 {
     let (mut x, mut y) = (96, 96);
@@ -430,6 +436,7 @@ impl Bar {
     fn new(g: &Gfx, hwnd: HWND) -> Result<Self> {
         let s = scale();
         let sh = shell::screen().1;
+        let before = stamps(Path::new("")); // see `look_around`
         let set = Settings::load();
         let scenes = scenes();
         let scene = scene_index(&scenes, &set.scene);
@@ -528,7 +535,7 @@ impl Bar {
             pal_from: colours(),
             pal: Ease::new(1.0, 0.22, 0.002),
         };
-        b.seen = b.stamps();
+        b.seen = [before[0], before[1], stamp(b.workspace.clone()), before[3]];
         if b.pinned {
             b.show.snap(1.0);
         }
@@ -653,18 +660,13 @@ impl Bar {
         (p.x as f32, p.y as f32)
     }
 
-    fn stamps(&self) -> [Option<SystemTime>; 4] {
-        let d = &paths().data;
-        let news = stamp(update::file());
-        [stamp(d.join("settings.ini")), stamp(d.join("pictures")), stamp(self.workspace.clone()), news]
-    }
-
-    /// Something changed in the window, or a folder was added. Every three seconds this compares four dates.
+    /// Something changed in the window, or a folder was added. Every three seconds this compares four dates. They are
+    /// always taken before anything is read: then a change in between is found at the next look, and none is missed.
     fn look_around(&mut self) {
         if self.measuring.is_none() {
             self.meter.read();
         }
-        let now = self.stamps();
+        let now = stamps(&self.workspace);
         if now[0] != self.seen[0] || now[1] != self.seen[1] {
             let set = Settings::load();
             self.rest = set.bar && set.icons == Icons::Resting;
@@ -710,7 +712,7 @@ impl Bar {
             self.rest = false;
             std::thread::spawn(setup::rest_is_over);
         }
-        self.seen = self.stamps();
+        self.seen = now;
     }
 
     /// Notice what comes to the desktop, and what the process that tidies has moved.
@@ -747,9 +749,11 @@ impl Bar {
 
     fn load_scenes(&mut self) {
         let was = self.scenes[self.scene].pal;
-        self.scenes = scenes();
+        let old = std::mem::replace(&mut self.scenes, scenes());
         self.scene = scene_index(&self.scenes, &Settings::load().scene);
-        self.scene_hover = None;
+        if !old.iter().map(|s| &s.key).eq(self.scenes.iter().map(|s| &s.key)) {
+            self.scene_hover = None;
+        }
         if self.scenes[self.scene].pal != was {
             self.recolour();
         }
@@ -772,7 +776,6 @@ impl Bar {
             s.scene = key;
             s.wallpaper = true;
         });
-        self.seen = self.stamps();
         // starting it can take a moment, so not on this thread
         std::thread::spawn(|| {
             if setup::is_running(setup::WALL_CLASS) {
@@ -2815,7 +2818,7 @@ mod tests {
             let g = Gfx::new().unwrap();
             let mut b = Bar::new(&g, h).unwrap();
             b.workspace = dir;
-            b.seen = b.stamps();
+            b.seen = stamps(&b.workspace);
             (b.folders, b.in_workspace) = read_folders(&b.workspace, &[]);
             shell::build_index_now(&b.index, &b.workspace);
             (g, b)
@@ -3511,6 +3514,18 @@ mod tests {
         assert!(matches!(b.click(&g, &Row::Tidy, undo), Act::PutBack(_)));
         b.moved = Some(Moved { at: ago, ..Moved::of(report(3, &[]), "", vec![]) });
         assert!(matches!(b.click(&g, &Row::Tidy, tidy), Act::Tidy));
+        finish(b);
+    }
+
+    #[test]
+    fn a_tile_stays_lit_when_the_settings_are_read_again() {
+        let (_g, mut b) = bar("tiles");
+        b.scene_hover = Some(1);
+        b.load_scenes();
+        assert_eq!(b.scene_hover, Some(1));
+        b.scenes.remove(0); // now another picture is there
+        b.load_scenes();
+        assert_eq!(b.scene_hover, None);
         finish(b);
     }
 

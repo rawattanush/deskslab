@@ -23,6 +23,7 @@ One press to update, keyboard control for the side bar, and wallpapers that no l
 - Keyboard control: `Ctrl+Alt+K` opens the side bar, ready to search. Arrow keys, Tab, Enter and Esc do the rest, and
   `Ctrl+C` copies a path. The shortcut can be changed or switched off with a right-click on the top of the bar
 - An icon beside every folder copies its path with one click
+- A setting that is changed at the very moment the side bar looks for changes is no longer missed
 
 ### Wallpapers
 
