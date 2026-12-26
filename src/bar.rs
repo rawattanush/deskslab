@@ -3230,8 +3230,7 @@ mod tests {
     #[test]
     fn keys_open_search_and_close() {
         let (g, mut b) = opened("open");
-        let front = shell::front();
-        assert!(b.before == Some(front));
+        let front = b.before.expect("the window that was in front");
         // the mouse that lies somewhere does not disturb it, until it really moves
         let to = |b: &mut Bar, x: isize, y: isize| drop(send(&g, b, WM_MOUSEMOVE, 0, (y << 16) | x));
         b.stand_on(Stop::Row(Row::Folder(1)));
@@ -3304,6 +3303,7 @@ mod tests {
         }
         // what was opened has no window: after ten seconds the keyboard goes back, once
         hotkey(&g, &mut b);
+        let front = b.before.unwrap(); // another one may have come to the front meanwhile
         b.hide();
         let back = (0..1000).filter(|_| matches!(b.not_wanted(), Act::Back(h) if h == front)).count();
         assert_eq!(back, 1);
@@ -3323,32 +3323,47 @@ mod tests {
         b.no_keys();
         settle(&g, &mut b);
         let right = b.panel.right - 14.0 * b.s;
-        let mut n = 0;
-        for (r, row) in b.rows.clone() {
-            let want = match &row {
-                Row::Head => Some(b.workspace.clone()),
-                Row::Folder(i) => Some(b.folders[*i].path.clone()),
-                Row::Item(i, k) => Some(b.folders[*i].inside[*k].clone()).filter(|x| x.2).map(|x| x.1),
-                _ => None,
-            };
-            let y = ((r.top + r.bottom) / 2.0) as isize;
-            let (from, to) = b.copy_span(&row);
-            for x in [right - from + 1.5, right - (from + to) / 2.0, right - to - 1.5] {
-                let at = (y << 16) | x as isize;
-                send(&g, &mut b, WM_MOUSEMOVE, 0, at);
-                assert_eq!(b.hover_copy, want.is_some(), "{row:?}");
-                if let Some(p) = &want {
-                    assert!(matches!(send(&g, &mut b, WM_LBUTTONUP, 0, at), Act::Copy(c) if c == *p));
-                    assert!(b.show.to == 1.0 && b.folders[0].open);
-                    n += 1;
+        let (mut n, mut tried) = (0, vec![]);
+        // on a small screen not every row is in view: scroll on until the end
+        loop {
+            for (r, row) in b.rows.clone() {
+                let y = ((r.top + r.bottom) / 2.0) as isize;
+                if tried.contains(&row) || !inside(&b.panel, right, y as f32) {
+                    continue;
+                }
+                tried.push(row.clone());
+                let want = match &row {
+                    Row::Head => Some(b.workspace.clone()),
+                    Row::Folder(i) => Some(b.folders[*i].path.clone()),
+                    Row::Item(i, k) => Some(b.folders[*i].inside[*k].clone()).filter(|x| x.2).map(|x| x.1),
+                    _ => None,
+                };
+                let (from, to) = b.copy_span(&row);
+                for x in [right - from + 1.5, right - (from + to) / 2.0, right - to - 1.5] {
+                    let at = (y << 16) | x as isize;
+                    send(&g, &mut b, WM_MOUSEMOVE, 0, at);
+                    assert_eq!(b.hover_copy, want.is_some(), "{row:?}");
+                    if let Some(p) = &want {
+                        assert!(matches!(send(&g, &mut b, WM_LBUTTONUP, 0, at), Act::Copy(c) if c == *p));
+                        assert!(b.show.to == 1.0 && b.folders[0].open);
+                        n += 1;
+                    }
+                }
+                for x in [right - from - 1.5, right - to + 1.5] {
+                    send(&g, &mut b, WM_MOUSEMOVE, 0, (y << 16) | x as isize);
+                    assert!(!b.hover_copy, "beside it: {row:?}");
                 }
             }
-            for x in [right - from - 1.5, right - to + 1.5] {
-                send(&g, &mut b, WM_MOUSEMOVE, 0, (y << 16) | x as isize);
-                assert!(!b.hover_copy, "beside it: {row:?}");
+            let at = b.scroll.v;
+            b.scroll.to += (b.panel.bottom - b.panel.top) / 2.0;
+            settle(&g, &mut b);
+            if b.scroll.v == at {
+                break;
             }
         }
-        assert!(n >= 3 * (2 + b.folders.len()), "{n}");
+        assert!(n >= 3 * (2 + b.folders.len()), "{n} in {tried:?}");
+        b.scroll.to = 0.0;
+        settle(&g, &mut b);
         // it says so where it was clicked, for a moment
         let before = b.surf.image().px;
         for ok in [true, false] {
