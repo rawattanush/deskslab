@@ -2,6 +2,20 @@
 
 Versions follow [semantic versioning](https://semver.org).
 
+## 1.3.0 - not published yet
+
+### Updates
+
+- Update now does it: one press, and Deskslab downloads the new version, checks it, installs it and starts again. Until
+  now it only opened the download page. It never starts without that press, and always goes to the latest version, however
+  many you have skipped
+- Only a genuine version is installed: each release carries a signature made with a key that is not on GitHub, and a file
+  that doesn't match it is deleted
+- When an update can't be finished, the version you have stays and keeps running
+- From 1.1.0 or 1.2.0, get this version from the download page once more; from then on, Update does the rest
+- What's new, a new page, shows after an update what has changed since the version you had. It is on the first page of the
+  window, too
+
 ## 1.2.0 - 2026-12-24
 
 A desktop with nothing on it but the wallpaper, a side bar that does more, and three new wallpapers.

@@ -14,6 +14,8 @@
 //! | `--undo --quiet`      | put the last tidied files back                                   |
 //! | `--start`             | used at sign-in: start what is switched on                       |
 //! | `--bar`, `--wallpaper`| one part (started by Deskslab itself)                            |
+//! | `--update`            | the window; it gets the latest version, checks it and starts it (a press on Update in the side bar) |
+//! | `--renew`             | the window; sets this version up over the installed one without asking (started by `--update`) |
 //! | `--check`             | ask GitHub for the latest version, if switched on and it is time; `start` or `now` behind it means sooner |
 //! | `--auto`              | move new things into the Workspace, if switched on (started by the side bar) |
 //! | `--draw`, `--shot`    | pictures of the wallpapers and pages, for the documentation      |
@@ -29,6 +31,7 @@ mod drop;
 mod gfx;
 mod guide;
 mod log;
+mod news;
 mod paths;
 mod settings;
 mod setup;

@@ -144,6 +144,30 @@ fn lower(p: &Path) -> String {
     s.strip_prefix("\\\\?\\").unwrap_or(&s).trim_end_matches('\\').to_string()
 }
 
+/// An empty folder for a test. A test that was ended by force leaves its folder behind, and Windows gives the number of an
+/// old process to a new one: so what is there goes first.
+#[cfg(test)]
+pub fn empty(name: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let d = std::env::temp_dir().join(format!("deskslab-{name}-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    assert!(std::fs::read_dir(&d).unwrap().next().is_none(), "{} is not empty", d.display());
+    d
+}
+
+/// Make a folder that leads elsewhere, for a test. That needs no special rights.
+#[cfg(test)]
+pub fn link(at: &Path, to: &Path) {
+    use std::os::windows::process::CommandExt;
+    let mut c = std::process::Command::new("cmd");
+    let said = c.creation_flags(0x0800_0000).args(["/c", "mklink", "/J"]).arg(at).arg(to).output().unwrap(); // no window
+    let there = std::fs::symlink_metadata(at).is_ok_and(|m| m.file_type().is_symlink());
+    assert!(there, "no link at {}: {}", at.display(), String::from_utf8_lossy(&said.stderr));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

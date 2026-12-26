@@ -150,14 +150,22 @@ Files are moved, not copied, and each move is written down before it happens. A 
 
 ## Updating and removing
 
-**Update:** download the new version and open it. Your settings, your Workspace as you have arranged it, and everything on
-your desktop stay as they are; **Tidy my desktop** is off unless you switch it on. What the old version leaves behind, the
-program and the wallpapers it drew, is deleted. The downloaded file is not needed after setup.
+**Update:** press **Update now** in the side bar, or at the top of Deskslab's window. That is all: Deskslab downloads the
+latest version from this project's releases on GitHub, checks that it is genuine, installs it and starts again. It does not
+matter how many versions you have skipped. Your settings, your Workspace as you have arranged it, and everything on your
+desktop stay as they are. What the old version leaves behind, the program and the wallpapers it drew, is deleted.
+
+You can close the window while it is downloading; then nothing changes. If an update can't be finished, the window says
+why, and the version you have goes on as before.
+
+**Update by hand:** [download the new version](https://github.com/rawattanush/deskslab/releases/latest/download/Deskslab.exe),
+open it and press **Update**. **Tidy my desktop** is off then unless you switch it on. Versions before 1.3.0 can only be
+updated this way.
 
 **Update notice:** while it is on, Deskslab asks GitHub at each start, and every twelve hours while it is running,
 whether there is a new version. To know right away, open Deskslab and click **Check for updates now** at the top. If
-there is one, the side bar and the window show **Update available**; a click opens the download page. It only looks at
-finished releases, and never downloads or installs anything by itself. If the switch says **No answer from GitHub
+there is one, the side bar and the window show **Update now**. It only looks at finished releases, and downloads nothing
+before you press that. If the switch says **No answer from GitHub
 lately**, something on the network is in the way, such as a proxy; then choose **Watch → Custom → Releases** on the
 project page to hear about new versions.
 

@@ -8,10 +8,11 @@ use std::path::PathBuf;
 /// Loaded when they are first used, which is after `main` has limited Windows to System32. Otherwise the libraries that
 /// *these* need are looked for next to the exe first, and a fake one in the Downloads folder would get to run.
 /// Everything the program uses belongs here; `tests/end-to-end.ps1` finds what is missing.
-const LATE: [&str; 21] = [
+const LATE: [&str; 22] = [
     "advapi32",
     "api-ms-win-core-winrt-error-l1-1-0",
     "api-ms-win-shcore-scaling-l1-1-1",
+    "bcrypt",
     "d2d1",
     "d3d11",
     "d3dcompiler_47",

@@ -1,16 +1,21 @@
-//! The update notice: at each start and every twelve hours, ask GitHub for the number of this project's latest version.
+//! The update notice, and the update: at each start and every twelve hours, ask GitHub for the number of this project's
+//! latest version. When there is a newer one and somebody presses Update, get it and start it (`fetch.rs`).
 //!
-//! This is the only part of Deskslab that goes online. It downloads and installs nothing: all that can come out of it
-//! is three small numbers, and a click on the notice opens the address below, which is fixed when the program is
-//! built. These rules keep it harmless even if somebody gets between this PC and GitHub:
+//! This is the only part of Deskslab that goes online. All that can come out of a question is three small numbers. These
+//! rules keep it harmless even if somebody gets between this PC and GitHub:
 //!
-//! * One question to one address. Neither is read from a file, the registry, the command line or an answer.
-//! * HTTPS with Windows' own certificate check, TLS 1.2 or later. Redirects are read, never followed.
+//! * The addresses are fixed when the program is built. None is read from a file, the registry or the command line.
+//! * HTTPS with Windows' own certificate check, TLS 1.2 or later. Redirects are read, never followed blindly.
 //! * Nothing about the person or the PC is sent: no cookies, no sign-in, no version, no id.
 //! * The answer has to be the address of a release of this very project, letter for letter, with a plain version number.
 //!   Everything else is dropped.
-//! * It runs in a process of its own (`--check`) that ends within half a minute, never with administrator rights, and
-//!   only while the switch is on.
+//! * The question runs in a process of its own (`--check`) that ends within half a minute.
+//! * Nothing is downloaded before somebody presses Update, nothing is started unless it carries the project's signature,
+//!   and none of it happens with administrator rights or while the switch is off.
+
+mod fetch;
+
+pub use fetch::{clear, folder_is_gone, get, STEPS};
 
 use crate::paths::paths;
 use crate::settings::Settings;
@@ -25,7 +30,7 @@ use windows::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0, WIN32_ERROR};
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
 
-/// The page a click on the notice opens. Always this one, whatever GitHub answered.
+/// What is new, and the way to update by hand. Always this page, whatever GitHub answered.
 pub const PAGE: &str = "https://github.com/rawattanush/deskslab/releases/latest";
 const HOST: PCWSTR = w!("github.com");
 const PATH: PCWSTR = w!("/rawattanush/deskslab/releases/latest");
@@ -67,6 +72,10 @@ impl When {
 pub struct Version(u16, u16, u16);
 
 impl Version {
+    pub const fn new(a: u16, b: u16, c: u16) -> Self {
+        Self(a, b, c)
+    }
+
     /// Three numbers of one to four digits with dots between them, and nothing else.
     fn parse(s: &str) -> Option<Self> {
         let number = |p: &str| {
@@ -84,7 +93,7 @@ impl Version {
         Self(1234, 5678, 9999)
     }
 
-    fn this() -> Option<Self> {
+    pub fn this() -> Option<Self> {
         Self::parse(env!("CARGO_PKG_VERSION"))
     }
 }
@@ -201,6 +210,7 @@ fn process(when: When) -> std::process::Command {
 
 /// Start the process that asks, if the switch is on and it is time.
 pub fn ask(when: When) {
+    clear();
     if wanted() && Memory::load().due(when, seconds()) {
         if let Err(e) = process(when).spawn() {
             log::note(&format!("could not look for a new version: {e}"));
@@ -304,22 +314,77 @@ impl Drop for Handle {
     }
 }
 
-/// Ask for the headers of one page and return where it redirects to, without going there. `main` calls this with the
-/// fixed address above; the tests call it with servers that misbehave.
-fn question(host: PCWSTR, port: u16, path: PCWSTR, flags: WINHTTP_OPEN_REQUEST_FLAGS) -> Result<Vec<u16>> {
-    let odd = |what: &str| Error::new(windows::Win32::Foundation::E_UNEXPECTED, what);
+/// GitHub's answer to one request. The parts are closed in this order.
+struct Reply {
+    request: Handle,
+    _connection: Handle,
+    _session: Handle,
+}
+
+fn odd(what: &str) -> Error {
+    Error::new(windows::Win32::Foundation::E_UNEXPECTED, what)
+}
+
+impl Reply {
+    fn status(&self) -> Result<u32> {
+        let (mut status, mut size) = (0u32, 4u32);
+        let number = WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER;
+        let to = Some(&mut status as *mut u32 as *mut c_void);
+        unsafe { WinHttpQueryHeaders(self.request.0, number, PCWSTR::null(), to, &mut size, std::ptr::null_mut())? };
+        Ok(status)
+    }
+
+    /// Where it redirects to. More than `N` letters are an error.
+    fn location<const N: usize>(&self) -> Result<Vec<u16>> {
+        let mut text = [0u16; N];
+        let mut size = size_of_val(&text) as u32;
+        let to = Some(text.as_mut_ptr() as *mut c_void);
+        let (what, none) = (WINHTTP_QUERY_LOCATION, PCWSTR::null());
+        unsafe { WinHttpQueryHeaders(self.request.0, what, none, to, &mut size, std::ptr::null_mut())? };
+        Ok(text.get(..size as usize / 2).ok_or_else(|| odd("the answer was too long"))?.to_vec())
+    }
+
+    /// The next piece of the page or file; nothing at its end.
+    fn read(&self, to: &mut [u8]) -> Result<usize> {
+        // asked for more than has arrived, Windows waits until all of it is there: from a server that sends one letter now
+        // and then, for ever
+        let (mut there, mut n) = (0, 0);
+        unsafe {
+            WinHttpQueryDataAvailable(self.request.0, &mut there)?;
+            let most = there.min(to.len() as u32);
+            if most > 0 {
+                WinHttpReadData(self.request.0, to.as_mut_ptr() as *mut c_void, most, &mut n)?;
+            }
+        }
+        Ok(n as usize)
+    }
+}
+
+fn is_redirect(status: u32) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// Send one request, with nothing in it but the address. `patience`: how long the other side may be silent (ms).
+fn send(
+    verb: PCWSTR,
+    host: PCWSTR,
+    port: u16,
+    path: PCWSTR,
+    flags: WINHTTP_OPEN_REQUEST_FLAGS,
+    patience: i32,
+) -> Result<Reply> {
     unsafe {
         // no proxy: the connection goes to the host above or nowhere
         let none = PCWSTR::null();
         let session = Handle::new(WinHttpOpen(w!("Deskslab"), WINHTTP_ACCESS_TYPE_NO_PROXY, none, none, 0))?;
-        WinHttpSetTimeouts(session.0, 5000, 5000, 5000, 8000)?;
+        WinHttpSetTimeouts(session.0, 5000, 5000, 5000, patience)?;
         let tls12 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
         // Windows versions without TLS 1.3 refuse the pair
         session
             .set(WINHTTP_OPTION_SECURE_PROTOCOLS, tls12 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3)
             .or_else(|_| session.set(WINHTTP_OPTION_SECURE_PROTOCOLS, tls12))?;
         let connection = Handle::new(WinHttpConnect(session.0, host, port, 0))?;
-        let request = WinHttpOpenRequest(connection.0, w!("HEAD"), path, none, none, std::ptr::null(), flags);
+        let request = WinHttpOpenRequest(connection.0, verb, path, none, none, std::ptr::null(), flags);
         let request = Handle::new(request)?;
         request.set(WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER)?;
         let off = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION;
@@ -328,21 +393,18 @@ fn question(host: PCWSTR, port: u16, path: PCWSTR, flags: WINHTTP_OPEN_REQUEST_F
         request.set(WINHTTP_OPTION_AUTOLOGON_POLICY, WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH)?;
         WinHttpSendRequest(request.0, None, None, 0, 0, 0)?;
         WinHttpReceiveResponse(request.0, std::ptr::null_mut())?;
-
-        let (mut status, mut size) = (0u32, 4u32);
-        let number = WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER;
-        let to = Some(&mut status as *mut u32 as *mut c_void);
-        WinHttpQueryHeaders(request.0, number, none, to, &mut size, std::ptr::null_mut())?;
-        if !matches!(status, 301 | 302 | 303 | 307 | 308) {
-            return Err(odd("the answer was not a redirect"));
-        }
-        // far more than the right answer needs; a longer one is an error
-        let mut text = [0u16; 256];
-        let mut size = size_of_val(&text) as u32;
-        let to = Some(text.as_mut_ptr() as *mut c_void);
-        WinHttpQueryHeaders(request.0, WINHTTP_QUERY_LOCATION, none, to, &mut size, std::ptr::null_mut())?;
-        Ok(text.get(..size as usize / 2).ok_or_else(|| odd("the answer was too long"))?.to_vec())
+        Ok(Reply { request, _connection: connection, _session: session })
     }
+}
+
+/// Ask for the headers of one page and return where it redirects to, without going there. `main` calls this with the
+/// fixed address above; the tests call it with servers that misbehave.
+fn question(host: PCWSTR, port: u16, path: PCWSTR, flags: WINHTTP_OPEN_REQUEST_FLAGS) -> Result<Vec<u16>> {
+    let reply = send(w!("HEAD"), host, port, path, flags, 8000)?;
+    if !is_redirect(reply.status()?) {
+        return Err(odd("the answer was not a redirect"));
+    }
+    reply.location::<256>() // far more than the right answer needs
 }
 
 #[cfg(test)]

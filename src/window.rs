@@ -11,7 +11,7 @@ use crate::setup::{self, Choices, Outcome, State, Step};
 use crate::style::*;
 use crate::tidy::{self, Kind, Plan};
 use crate::wall::picture;
-use crate::{auto, log, shell, update};
+use crate::{auto, log, news, shell, update};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::size_of;
@@ -31,6 +31,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const CLASS: PCWSTR = setup::WINDOW_CLASS;
 const WM_NEWS: u32 = WM_APP + 2;
 const WM_PAGE: u32 = WM_APP + 3;
+/// Behind `WM_PAGE`: not a page, but a press on Update in the side bar.
+const UPDATE: usize = 4;
 const T_ANIM: usize = 1;
 /// The page is laid out for this size and scaled as a whole.
 const SIZE: (f32, f32) = (960.0, 620.0);
@@ -47,6 +49,7 @@ enum Page {
     Home,
     Remove,
     Guide,
+    News,
     Gone,
     Failed,
 }
@@ -61,6 +64,8 @@ enum Id {
     Keep,
     Icons,
     GetUpdate,
+    UpdatePage,
+    ToNews,
     AskNow,
     Pin,
     Tidy,
@@ -97,6 +102,19 @@ enum News {
     Icons(bool),
     /// GitHub was asked for the latest version. Did it answer?
     Asked(bool),
+    /// How far getting the new version is, and what came of it (`false`: there is none).
+    Getting(usize, State),
+    Got(std::result::Result<bool, String>),
+}
+
+/// Updating after a press on Update.
+#[derive(Clone, Copy, PartialEq)]
+enum Updating {
+    No,
+    /// This window gets the new version. It can be closed at any time: nothing has changed yet.
+    Getting,
+    /// This is the new version. It sets itself up without asking.
+    Placing,
 }
 
 /// What came of asking for a new version with a click.
@@ -166,6 +184,7 @@ struct Win {
     newer: Option<update::Version>,
     unanswered: bool,
     asked: Asked,
+    updating: Updating,
     installed: bool,
     can_put_back: bool,
     plan: Option<Plan>,
@@ -181,6 +200,8 @@ struct Win {
     pal: Ease,
     steps: Vec<(String, State)>,
     outcome: Outcome,
+    /// An update is done: the version that was here before.
+    updated: Option<update::Version>,
     /// What a page has to say: problems, or the result of the last click.
     notes: Vec<String>,
     notice: String,
@@ -233,6 +254,7 @@ impl Win {
             newer: update::news(),
             unanswered: update::unanswered(),
             asked: Asked::Not,
+            updating: Updating::No,
             installed,
             can_put_back: !tidy::open_records(&setup::records()).is_empty(),
             plan: None,
@@ -247,6 +269,7 @@ impl Win {
             pal: Ease::new(1.0, 0.16, 0.002),
             steps: vec![],
             outcome: Outcome::default(),
+            updated: None,
             notes: vec![],
             notice: String::new(),
             files_too: false,
@@ -315,6 +338,17 @@ impl Win {
         });
     }
 
+    /// Somebody pressed Update: that is the one question, and it is answered.
+    fn get_update(&mut self) {
+        self.updating = Updating::Getting;
+        self.steps = update::STEPS.iter().map(|s| (s.to_string(), State::Waiting)).collect();
+        self.go(Page::Working);
+        self.work(|post| {
+            let r = update::get(&mut |step, state| post.send(News::Getting(step, state)));
+            post.send(News::Got(r));
+        });
+    }
+
     fn tidy_now(&mut self) {
         let Some(plan) = self.plan.clone() else { return };
         let (kinds, workspace) = (self.kinds.clone(), self.set.workspace.clone());
@@ -359,6 +393,23 @@ impl Win {
                         s.1 = state;
                     }
                 }
+                News::Getting(at, state) => {
+                    if let Some(s) = self.steps.get_mut(at) {
+                        s.1 = state;
+                    }
+                }
+                // the window of the new version is there and goes on
+                News::Got(Ok(true)) => unsafe { PostQuitMessage(0) },
+                News::Got(Ok(false)) => {
+                    self.finished();
+                    self.go(Page::Home);
+                    self.notice = "This is the latest version already.".into();
+                }
+                News::Got(Err(e)) => {
+                    self.finished();
+                    self.notes = vec![e];
+                    self.go(Page::Failed);
+                }
                 News::Tell(what) => {
                     self.steps.iter_mut().for_each(|s| s.1 = State::Done);
                     self.steps.push((what, State::Working(0, 0)));
@@ -366,8 +417,9 @@ impl Win {
                 News::Installed(Ok(o)) => {
                     self.finished();
                     self.notes = o.notes.clone();
+                    self.updated = o.from.filter(|v| news::since(Some(*v)).next().is_some());
                     self.outcome = o;
-                    self.go(Page::Done);
+                    self.go(if self.updated.is_some() { Page::News } else { Page::Done });
                 }
                 News::Installed(Err(e)) => {
                     self.finished();
@@ -469,6 +521,9 @@ impl Win {
         }
         self.page = page;
         self.notice.clear();
+        if !matches!(page, Page::Working | Page::Done | Page::Failed | Page::Guide | Page::News) {
+            self.updating = Updating::No;
+        }
         if self.asked != Asked::Waiting {
             self.asked = Asked::Not; // an old answer says nothing about now
         }
@@ -554,7 +609,9 @@ impl Win {
                     self.work(move |post| post.send(News::Icons(setup::show_icons(show))));
                 }
             }
-            Id::GetUpdate => shell::browse(update::PAGE),
+            Id::GetUpdate => self.get_update(),
+            Id::UpdatePage => shell::browse(update::PAGE),
+            Id::ToNews => self.go(Page::News),
             Id::AskNow => {
                 self.asked = Asked::Waiting;
                 let post = self.post.clone();
@@ -877,6 +934,7 @@ impl Win {
             Page::Home => self.home_page(g),
             Page::Remove => self.remove_page(g),
             Page::Guide => self.guide_page(g),
+            Page::News => self.news_page(g),
             Page::Gone => self.gone_page(g),
             Page::Failed => self.failed_page(g),
         }
@@ -1035,7 +1093,12 @@ impl Win {
 
     fn working_page(&mut self, g: &Gfx) {
         let s = self.s;
-        self.heading(g, "ONE MOMENT", "WORKING");
+        self.heading(g, "ONE MOMENT", if self.updating == Updating::No { "WORKING" } else { "UPDATING" });
+        if self.updating == Updating::Getting {
+            let at = self.r(LEFT, 534.0, RIGHT, 556.0);
+            let text = "The rest happens by itself. Closing this window stops it, and nothing changes.";
+            self.surf.text(g, text, &self.font.small, at, paper(0.6), 0.0);
+        }
         let steps = std::mem::take(&mut self.steps);
         for (i, (label, state)) in steps.iter().enumerate() {
             let y = 122.0 + i as f32 * 40.0;
@@ -1045,6 +1108,7 @@ impl Win {
                 State::Waiting => (0.35, String::new()),
                 State::Working(n, of) if *of > 0 => (1.0, format!("{n} OF {of}")),
                 State::Working(..) => (1.0, String::new()),
+                State::Megabytes(n, of) => (1.0, format!("{n} OF {of} MB")),
                 State::Done => (0.8, "DONE".into()),
                 State::Skipped => (0.8, "SKIPPED".into()),
             };
@@ -1053,7 +1117,7 @@ impl Win {
                     self.surf.fill_poly(&shape, accent(1.0));
                     self.surf.text(g, "\u{E73E}", &self.font.icon, mark, ink(1.0), 0.0);
                 }
-                State::Working(n, of) => {
+                State::Working(n, of) | State::Megabytes(n, of) => {
                     self.surf.stroke_poly(&shape, accent(1.0), 1.4 * s);
                     let k = if *of > 0 { *n as f32 / *of as f32 } else { 0.45 };
                     let part =
@@ -1117,7 +1181,7 @@ impl Win {
         self.heading(g, concat!("VERSION ", env!("CARGO_PKG_VERSION")), "YOUR DESKTOP");
         let updates = self.set.wants_updates();
         let (id, label) = match (self.newer, self.asked) {
-            (Some(v), _) => (Some(Id::GetUpdate), format!("UPDATE AVAILABLE: {v}")),
+            (Some(v), _) => (Some(Id::GetUpdate), format!("UPDATE NOW TO {v}")),
             _ if !updates => (None, String::new()), // switched off means that it never goes online
             (_, Asked::Not) => (Some(Id::AskNow), "CHECK FOR UPDATES NOW".into()),
             (_, Asked::Waiting) => (None, "ASKING GITHUB...".into()),
@@ -1154,7 +1218,8 @@ impl Win {
         self.button(g, LEFT + 360.0, RIGHT, 462.0, Id::OpenWorkspace, "OPEN WORKSPACE", false, on);
         self.surf.fill(self.r(LEFT, 516.0, RIGHT, 517.0), paper(0.14));
         let x = self.link(g, LEFT, 536.0, Id::ToGuide, "HOW IT WORKS");
-        self.link(g, x + 26.0, 536.0, Id::ToRemove, "REMOVE DESKSLAB");
+        let x = self.link(g, x + 20.0, 536.0, Id::ToNews, "WHAT'S NEW");
+        self.link(g, x + 20.0, 536.0, Id::ToRemove, "REMOVE DESKSLAB");
         self.button(g, 748.0, 922.0, 526.0, Id::Close, "CLOSE", true, true);
     }
 
@@ -1235,6 +1300,79 @@ impl Win {
         self.button(g, 748.0, 922.0, 522.0, Id::Back, "BACK", true, true);
     }
 
+    /// What has changed: since the version that was here before, or in all versions.
+    fn news_page(&mut self, g: &Gfx) {
+        let s = self.s;
+        let tag =
+            if self.updated.is_some() { "UPDATE FINISHED" } else { concat!("VERSION ", env!("CARGO_PKG_VERSION")) };
+        self.heading(g, tag, "WHAT'S NEW");
+        let area = self.r(LEFT - 8.0, 104.0, RIGHT, 500.0);
+        let (left, right) = (area.left + 8.0 * s, area.right - 18.0 * s);
+        self.surf.clip(area);
+        let mut y = area.top - self.scroll.v;
+        let seen = |y: f32, h: f32| y + h > area.top && y < area.bottom;
+        if let Some(from) = self.updated {
+            let done = format!("Updated from {from}. Your settings, Workspace and desktop are as you left them.");
+            let all: Vec<String> = [done].into_iter().chain(self.notes.iter().take(4).cloned()).collect();
+            for text in &all {
+                let h = g.height(text, &self.font.text, right - left);
+                self.surf.text(g, text, &self.font.text, rect(left, y, right, y + h + 4.0 * s), paper(0.88), 0.0);
+                y += h + 14.0 * s;
+            }
+        }
+        let releases: Vec<_> = news::since(self.updated).collect();
+        for r in &releases {
+            if releases.len() > 1 {
+                let line = rect(left, y, right, y + 20.0 * s);
+                self.surf.text(g, &format!("VERSION {}", r.version), &self.font.tag, line, accent(1.0), 2.0 * s);
+                y += 28.0 * s;
+            }
+            for f in r.features {
+                let (w, h) = (200.0 * s, 125.0 * s);
+                let x = left + w + 18.0 * s;
+                let text = g.height(f.text, &self.font.text, right - x);
+                let row = h.max(28.0 * s + text);
+                if seen(y, row) {
+                    let at = rect(left, y, left + w, y + h);
+                    self.surf.fill(offset(at, 4.0 * s), ember(1.0));
+                    let (name, bytes) = f.picture;
+                    if !self.surf.picture(name, at, 1.0, || crate::wall::image::read_bytes(bytes, None).ok()) {
+                        self.surf.fill(at, ink2(1.0));
+                    }
+                    self.surf.stroke_poly(&slab(at, 0.0), paper(0.35), 1.2 * s);
+                    let head = rect(x, y - 3.0 * s, right, y + 23.0 * s);
+                    self.surf.text(g, f.title, &self.font.row, head, paper(0.95), 0.5 * s);
+                    let body = rect(x, y + 26.0 * s, right, y + 30.0 * s + text);
+                    self.surf.text(g, f.text, &self.font.text, body, paper(0.72), 0.0);
+                }
+                y += row + 22.0 * s;
+            }
+            if !r.features.is_empty() && !r.fixes.is_empty() {
+                let line = rect(left, y - 2.0 * s, right, y + 18.0 * s);
+                self.surf.text(g, "ALSO", &self.font.tag, line, paper(0.55), 2.0 * s);
+                y += 24.0 * s;
+            }
+            for text in r.fixes {
+                let x = left + 18.0 * s;
+                let h = g.height(text, &self.font.text, right - x);
+                if seen(y, h) {
+                    self.surf
+                        .fill_poly(&slab(rect(left, y + 6.0 * s, left + 9.0 * s, y + 13.0 * s), 2.0 * s), accent(1.0));
+                    self.surf.text(g, text, &self.font.text, rect(x, y, right, y + h + 4.0 * s), paper(0.8), 0.0);
+                }
+                y += h + 9.0 * s;
+            }
+            y += 18.0 * s;
+        }
+        self.surf.unclip();
+        self.scroll_bar(area, y - (area.top - self.scroll.v) - 18.0 * s);
+        self.surf.fill(self.r(LEFT, 508.0, RIGHT, 509.0), paper(0.14));
+        let x = self.link(g, LEFT, 536.0, Id::ToGuide, "HOW IT WORKS");
+        self.link(g, x + 26.0, 536.0, Id::UpdatePage, "ALL THE DETAILS");
+        let (id, label) = if self.updated.is_some() { (Id::Close, "CLOSE") } else { (Id::Back, "BACK") };
+        self.button(g, 748.0, 922.0, 522.0, id, label, true, true);
+    }
+
     /// Note how far a list of this height can scroll, and draw the bar for it.
     fn scroll_bar(&mut self, area: Rect, height: f32) {
         let track = area.bottom - area.top;
@@ -1264,19 +1402,27 @@ impl Win {
     }
 
     fn failed_page(&mut self, g: &Gfx) {
-        self.heading(g, "SETUP STOPPED", "THAT DID NOT WORK");
+        let getting = self.updating == Updating::Getting;
+        self.heading(g, if getting { "UPDATE STOPPED" } else { "SETUP STOPPED" }, "THAT DID NOT WORK");
         let mut y = 112.0;
         for n in self.notes.clone() {
             y = self.say(g, y, &n, 0.88) + 10.0;
         }
-        self.say(
-            g,
-            y + 4.0,
-            "You can try again; nothing is lost. If it keeps happening, the manual lists what may help.",
-            0.62,
-        );
-        self.link(g, LEFT, 536.0, Id::Help, "MANUAL");
-        self.button(g, 560.0, 728.0, 526.0, Id::SetUp, "TRY AGAIN", false, true);
+        let (text, again) = match getting {
+            true => (
+                "Nothing has changed: the version you have goes on as before. If it keeps happening, you can get the new one from the download page.",
+                Id::GetUpdate,
+            ),
+            false => {
+                ("You can try again; nothing is lost. If it keeps happening, the manual lists what may help.", Id::SetUp)
+            }
+        };
+        self.say(g, y + 4.0, text, 0.62);
+        let x = self.link(g, LEFT, 536.0, Id::Help, "MANUAL");
+        if getting {
+            self.link(g, x + 26.0, 536.0, Id::UpdatePage, "DOWNLOAD PAGE");
+        }
+        self.button(g, 580.0, 728.0, 526.0, again, "TRY AGAIN", false, true);
         self.button(g, 748.0, 922.0, 522.0, Id::Close, "CLOSE", true, true);
     }
 
@@ -1306,7 +1452,8 @@ impl Win {
         let wanted = match self.page {
             Page::Setup => Id::SetUp,
             Page::Files if self.before == Page::Setup => Id::Back,
-            Page::Guide => Id::Back,
+            Page::News if self.updated.is_some() => Id::Close,
+            Page::Guide | Page::News => Id::Back,
             Page::Done | Page::Gone | Page::Failed => Id::Close,
             _ => return None, // moving files or removing needs a click, or Tab and Enter
         };
@@ -1322,7 +1469,8 @@ impl Win {
                 return known.or(self.main_button().filter(|_| vk == VK_RETURN));
             }
             VK_ESCAPE => match self.page {
-                Page::Files | Page::Remove | Page::Guide => return Some(Id::Back),
+                Page::News if self.updated.is_some() => return Some(Id::Close),
+                Page::Files | Page::Remove | Page::Guide | Page::News => return Some(Id::Back),
                 Page::Working => {}
                 _ => return Some(Id::Close),
             },
@@ -1337,7 +1485,7 @@ impl Win {
     }
 
     fn wheel(&mut self, by: f32) {
-        if matches!(self.page, Page::Files | Page::Guide) {
+        if matches!(self.page, Page::Files | Page::Guide | Page::News) {
             self.scroll.to = (self.scroll.to + by).clamp(0.0, self.scroll_max);
             self.animate(true);
         }
@@ -1429,8 +1577,12 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_PAGE => {
             with(|a| {
                 if !a.win.busy {
-                    a.win.go([Page::Home, Page::Files, Page::Remove, Page::Guide][wp.0.min(3)]);
+                    let page = [Page::Home, Page::Files, Page::Remove, Page::Guide].get(wp.0).copied();
+                    a.win.go(page.unwrap_or(Page::Home));
                     (a.win.before, a.win.guide_from) = (Page::Home, Page::Home);
+                    if wp.0 == UPDATE {
+                        a.win.get_update();
+                    }
                 }
                 a.win.render(&a.g);
             });
@@ -1506,10 +1658,10 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             });
         }
         WM_CLOSE => {
-            // files may be on the move: finish that first, out of sight
+            // files may be on the move: finish that first, out of sight. A download just stops
             let busy = with(|a| {
-                a.win.closing = a.win.busy;
-                a.win.busy
+                a.win.closing = a.win.busy && a.win.updating != Updating::Getting;
+                a.win.closing
             });
             if busy == Some(true) {
                 let _ = ShowWindow(h, SW_HIDE);
@@ -1546,6 +1698,7 @@ pub fn main(arg: Option<&str>) -> Result<()> {
             {
                 let _ = AllowSetForegroundWindow(pid);
                 let n = match page {
+                    Page::Home if arg == Some("--update") => UPDATE,
                     Page::Files => 1,
                     Page::Remove => 2,
                     Page::Guide => 3,
@@ -1584,8 +1737,15 @@ pub fn main(arg: Option<&str>) -> Result<()> {
         if !matches!(page, Page::Remove) {
             win.scan();
         }
-        if page == Page::Home {
-            std::thread::spawn(|| update::ask(update::When::Start)); // the side bar may be switched off
+        match arg {
+            Some("--update") if page == Page::Home => win.get_update(),
+            Some("--renew") if page == Page::Setup && win.installed => {
+                win.updating = Updating::Placing;
+                win.set_up();
+            }
+            // the side bar may be switched off
+            _ if page == Page::Home => drop(std::thread::spawn(|| update::ask(update::When::Start))),
+            _ => {}
         }
         win.render(&g);
         APP.with(|a| *a.borrow_mut() = Some(App { g, win }));
@@ -1614,7 +1774,9 @@ pub fn shot(page: &str, s: f32) -> Result<crate::wall::image::Img> {
         "remove" => Page::Remove,
         "guide" | "guide-use" | "guide-questions" | "guide-legal" => Page::Guide,
         "gone" => Page::Gone,
-        "failed" => Page::Failed,
+        "failed" | "update-failed" => Page::Failed,
+        "updating" => Page::Working,
+        "news" | "updated" => Page::News,
         _ => Page::Setup,
     };
     let mut w = Win::new(&g, HWND::default(), s, which)?;
@@ -1623,7 +1785,19 @@ pub fn shot(page: &str, s: f32) -> Result<crate::wall::image::Img> {
     w.plan = tidy::scan(&p.desktop, &tidy::Around::here(&workspace)).ok();
     w.set.workspace = workspace.clone();
     w.tab = ["guide", "guide-use", "guide-questions", "guide-legal"].iter().position(|t| *t == page).unwrap_or(0);
+    w.updating = match page {
+        "updating" | "update-failed" => Updating::Getting,
+        _ => Updating::No,
+    };
     match which {
+        Page::Working if w.updating == Updating::Getting => {
+            let state = [State::Megabytes(21, 35), State::Waiting, State::Waiting];
+            w.steps = update::STEPS.iter().map(|s| s.to_string()).zip(state).collect();
+        }
+        Page::News if page == "updated" => w.updated = Some(update::Version::new(1, 1, 0)),
+        Page::Failed if w.updating == Updating::Getting => {
+            w.notes = vec!["GitHub did not answer. Is this PC online?".into()]
+        }
         Page::Working => {
             let c = Choices { settings: w.set.clone(), tidy: w.plan.clone().map(|p| (p, vec![])), hide_icons: None };
             let state = [State::Done, State::Done, State::Working(14, 23)];
@@ -1631,7 +1805,8 @@ pub fn shot(page: &str, s: f32) -> Result<crate::wall::image::Img> {
             w.steps = c.steps().iter().enumerate().map(|(i, x)| (x.label().to_string(), at(i))).collect();
         }
         Page::Done => {
-            w.outcome = Outcome { report: tidy::Report { moved: 23, ..Default::default() }, workspace, notes: vec![] }
+            w.outcome =
+                Outcome { report: tidy::Report { moved: 23, ..Default::default() }, workspace, ..Default::default() }
         }
         Page::Failed => w.notes = vec!["Could not copy the program: the disk is full.".into()],
         _ => {}

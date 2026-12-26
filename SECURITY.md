@@ -13,11 +13,12 @@ you for it.
 ## What Deskslab can and can't do
 
 - It runs with your normal rights, never as administrator, and installs no driver or service.
-- It never downloads or installs anything. Its only network connection is the [update notice](PRIVACY.md#the-update-notice):
-  one question, at each start, twice a day and when you click, to a fixed address on github.com over HTTPS, in a separate
-  process that ends right after. All it takes from the answer is a version number, and only if it is a release of this
-  project. A click on the notice opens this project's download page, an address that is built into the program. With the
-  switch off, it never goes online.
+- It goes online for its own updates only. The [update notice](PRIVACY.md#the-update-notice) is one question, at each start,
+  twice a day and when you click, to a fixed address on github.com over HTTPS, in a separate process that ends right
+  after. All it takes from the answer is a version number, and only if it is a release of this project. With the switch
+  off, it never goes online.
+- It downloads something only when you press **Update now**, and only this project's own releases. See
+  [how an update is checked](#how-an-update-is-checked).
 - It never deletes your files. Undo records are checked: an altered one can't overwrite anything, or move it to another
   drive or into the network. Run as administrator, Deskslab puts things back on the desktop only.
 - Things dropped on the side bar move only within one drive. A path in the network is refused before anything asks for it,
@@ -31,11 +32,28 @@ you for it.
 
 The one place to download Deskslab is [this project's releases page](https://github.com/rawattanush/deskslab/releases). It
 is not in any store or on any download site, and nobody will ever send it to you. Deskslab itself never shows a pop-up that
-asks you to install something; the update notice is a line in its side bar and window, and it leads to that page.
+asks you to install something; the update notice is a line in its side bar and window, and nothing happens until you press
+it.
+
+## How an update is checked
+
+That a file comes from this project's page is not enough, because somebody could get into the account. So each release has
+a small file next to it, `Deskslab.exe.sig`, with the version, the size and the SHA-256 of the program, signed (ECDSA P-256)
+with a key that is not on GitHub. The other half of that key is built into Deskslab. Before a new version is started:
+
+- the signature has to be right, and for exactly the version that was asked for, which has to be newer than yours;
+- the file on your disk has to match it to the last byte. It is held from that check until it has started, so nothing can be
+  put in its place.
+
+Anything else is deleted, and the version you have stays. The download goes to github.com and from there to GitHub's own
+servers, over HTTPS; a redirect to any other place is refused. Updates never run with administrator rights. Because this
+check takes its place, Windows does not show its notice about an unknown publisher for updates; your antivirus looks at the
+file as usual.
 
 ## Check your download
 
 Releases are built by [GitHub Actions](.github/workflows/release.yml) from the tagged source, never on somebody's own PC.
+The maintainer checks that proof before signing one.
 Each release lists a SHA-256 checksum:
 
 ```powershell

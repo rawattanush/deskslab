@@ -1,18 +1,23 @@
 # Privacy policy
 
-Applies to Deskslab 1.2.0 and later (1.0.0 has no update notice and never goes online). Last changed: 24 December 2026.
+Applies to Deskslab 1.3.0 and later (up to 1.2.0 it never downloads anything, and 1.0.0 never goes online). Last changed:
+25 December 2026.
 
 **Deskslab collects nothing about you.** It has no account, no analytics, no advertising and no crash reports. It goes
-online for one thing only, the update notice, and you can switch that off.
+online for one thing only, its own updates, and you can switch that off.
 
 ## The update notice
 
-While **Update notice** is on, Deskslab asks github.com for the number of its latest version: at each start, every twelve
-hours while it is running, and when you click **Check for updates now**. If there was no answer, it tries again an hour
-later, or after ten minutes if the PC was offline. That is all it does: nothing is downloaded or installed, and nothing
-about you, your PC, your files or the version you use is sent. As with every website, GitHub sees the internet address the
-question comes from, and so can tell roughly when Deskslab is started there, under [GitHub's privacy statement][gh].
-Whoever runs your network can see that github.com was contacted.
+While **Update notice** is on, Deskslab asks github.com for the number of its latest version: at each start, every
+twelve hours while it is running, and when you click **Check for updates now**. If there was no answer, it tries again
+an hour later, or after ten minutes if the PC was offline. Nothing about you, your PC, your files or the version you use
+is sent. As with every website, GitHub sees the internet address the question comes from, and so can tell roughly when
+Deskslab is started there, under [GitHub's privacy statement][gh]. Whoever runs your network can see that github.com was
+contacted.
+
+When you press **Update now**, and only then, it also downloads the latest version from this project's releases. GitHub
+sends that from a server of its own (a name ending in `githubusercontent.com`), which sees the same: your internet address
+and which file was asked for.
 
 You choose during setup, and can change it at any time in Deskslab's window. While it is off, Deskslab opens no network
 connection at all, and **Check for updates now** is not shown. If you had version 1.0.0, it stays off until you have seen
@@ -37,14 +42,16 @@ the switch.
 
 In `%LOCALAPPDATA%\Deskslab`: your settings, the number of the latest version and when it was asked for, a record of
 moved files (needed to undo), a list of what stays on the desktop (while **Keep it tidy** is on), a list of what is new
-and has a dot, copies of the pictures you add, a copy of your old desktop picture, drawn wallpapers, and a small log
-that can contain file names. The log is deleted and started again when it passes 128 KB.
+and has a dot, copies of the pictures you add, a copy of your old desktop picture, drawn wallpapers, a new version while
+it is being installed, and a small log that can contain file names. The log is deleted and started again when it passes
+128 KB.
 
 All of it stays on your PC. Removing Deskslab deletes the whole folder.
 
 ## When something does go online
 
-- **Help links** and **Update available** open this project's pages in your browser. From there, [GitHub's privacy statement][gh] applies.
+- **Help links**, **All the details** and **Download page** open this project's pages in your browser. From there,
+  [GitHub's privacy statement][gh] applies.
 - **Downloading** Deskslab and **reporting a problem** also happen on GitHub, under the same statement. Reports are
   public: take names and paths you want to keep private out of the log before you attach it.
 - If Windows keeps your Desktop in **OneDrive**, your Workspace is next to it and OneDrive syncs both, as it did before.

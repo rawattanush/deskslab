@@ -1,6 +1,7 @@
 name: Release
 
-# Push a tag such as v1.2.3 to publish that version.
+# Push a tag such as v1.2.3 to build that version. It becomes a draft: the maintainer checks it, adds the signature that
+# installed copies ask for (Deskslab.exe.sig, made with a key that is not on GitHub) and publishes it.
 on:
   push:
     tags: ["v*"]
@@ -53,7 +54,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Publish
+    name: Draft
     needs: [test, build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -73,4 +74,4 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" dist/Deskslab.exe dist/SHA256SUMS.txt --title "Deskslab ${GITHUB_REF_NAME#v}" --notes-file dist/notes.md --verify-tag
+        run: gh release create "$GITHUB_REF_NAME" --draft dist/Deskslab.exe dist/SHA256SUMS.txt --title "Deskslab ${GITHUB_REF_NAME#v}" --notes-file dist/notes.md --verify-tag

@@ -154,7 +154,7 @@ mod tests {
 
     impl Dir {
         fn new(name: &str) -> Self {
-            let d = std::env::temp_dir().join(format!("deskslab-new-{name}-{}", std::process::id()));
+            let d = crate::paths::empty(&format!("new-{name}"));
             ["Desktop", "Shared", "Workspace\\02 Docs"].iter().for_each(|x| fs::create_dir_all(d.join(x)).unwrap());
             Self(d)
         }

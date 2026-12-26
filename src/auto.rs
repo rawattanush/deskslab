@@ -349,16 +349,13 @@ pub fn main() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
 
     /// A throwaway desktop.
     struct Desk(PathBuf);
 
     impl Desk {
         fn new() -> Self {
-            static N: AtomicU32 = AtomicU32::new(0);
-            let n = N.fetch_add(1, Ordering::Relaxed);
-            let d = std::env::temp_dir().join(format!("deskslab-auto-{}-{n}", std::process::id()));
+            let d = crate::paths::empty("auto");
             fs::create_dir_all(d.join("desk")).unwrap();
             Self(d)
         }

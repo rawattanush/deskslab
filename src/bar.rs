@@ -1222,7 +1222,7 @@ impl Bar {
                 self.surf.text(g, "\u{E777}", &f.icon, icon, c, 0.0);
                 if a > 0.0 {
                     let name = rect(lx, r.top, rx - 48.0 * s, r.bottom);
-                    self.surf.text(g, "UPDATE AVAILABLE", &f.label, name, fade(c, a), 0.6 * s);
+                    self.surf.text(g, "UPDATE NOW", &f.label, name, fade(c, a), 0.6 * s);
                     let version = self.newer.map(|v| v.to_string()).unwrap_or_default();
                     let c = if hovered { ink(0.62 * a) } else { paper(0.5 * a) };
                     self.surf.text(g, &version, &f.tag_right, rect(rx - 90.0 * s, r.top, rx - 4.0 * s, r.bottom), c, s);
@@ -1600,6 +1600,7 @@ impl Bar {
                     self.open_usage((self.usage_open != Some(w)).then_some(w)); // a second click closes it
                 }
             }
+            Row::Update if self.wide.v <= 0.5 => self.wide.to = 1.0, // first show what it is
             Row::Update => {
                 self.hide();
                 return Act::Update;
@@ -1988,7 +1989,7 @@ fn run(h: HWND, act: Act) {
         Act::Reveal(p) => shell::reveal(&p),
         Act::Place(place) => shell::open_place(place.about().2),
         Act::Focus => shell::bring_to_front(h),
-        Act::Update => shell::browse(update::PAGE),
+        Act::Update => setup::open_window(Some("--update")),
         Act::Menu => menu(h),
         Act::Tidy => {
             with(|a| a.bar.work(tidy_all));

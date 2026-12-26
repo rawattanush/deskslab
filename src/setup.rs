@@ -11,9 +11,9 @@
 
 use crate::paths::{paths, same, EXE};
 use crate::settings::{Icons, Settings};
-use crate::{auto, guide, log, shell, tidy};
+use crate::{auto, guide, log, shell, tidy, update};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use windows::core::*;
@@ -358,6 +358,11 @@ pub fn is_running(class: PCWSTR) -> bool {
     !running(class).is_empty()
 }
 
+/// Has this process opened Deskslab's window?
+pub fn has_window(process: u32) -> bool {
+    running(WINDOW_CLASS).iter().any(|(_, pid)| *pid == process)
+}
+
 /// Close one part politely; if it does not listen within five seconds, end it.
 pub fn stop(class: PCWSTR) {
     for (h, pid) in running(class) {
@@ -590,6 +595,8 @@ impl Step {
 pub enum State {
     Waiting,
     Working(usize, usize),
+    /// A download: how much of how much.
+    Megabytes(usize, usize),
     Done,
     /// It went on without this step; the text says why.
     Skipped,
@@ -632,17 +639,16 @@ impl Choices {
 pub struct Outcome {
     pub report: tidy::Report,
     pub workspace: PathBuf,
+    /// The version that was here before.
+    pub from: Option<update::Version>,
     /// Things that did not work but did not stop the setup.
     pub notes: Vec<String>,
 }
 
-/// Put a file in place. A virus scanner may hold a program that was just written, so this tries for about three seconds.
-fn place_program(from: &Path, to: &Path) -> io::Result<()> {
-    if same(from, to) {
-        return Ok(());
-    }
+/// A virus scanner may hold a program that was just written, so this tries for about three seconds.
+pub fn patiently<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     for wait in [50, 100, 200, 400, 800, 1600] {
-        match place_now(from, to) {
+        match f() {
             // access denied, in use, locked, looked into
             Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33 | 1224)) => {
                 std::thread::sleep(Duration::from_millis(wait))
@@ -650,22 +656,49 @@ fn place_program(from: &Path, to: &Path) -> io::Result<()> {
             r => return r,
         }
     }
-    place_now(from, to)
+    f()
 }
 
-/// Moves a running older one out of the way first (Windows allows renaming it, not replacing).
+fn place_program(from: &Path, to: &Path) -> io::Result<()> {
+    if same(from, to) {
+        return Ok(());
+    }
+    patiently(|| place_now(from, to))
+}
+
+/// In one step, so that there is a program to start at every moment, even if the power fails. Windows does not allow that
+/// while the old one is running: then it is moved out of the way first, and goes back if the new one does not get there.
 fn place_now(from: &Path, to: &Path) -> io::Result<()> {
-    let bytes = fs::read(from)?;
     let new = to.with_extension("new");
-    fs::write(&new, &bytes)?;
-    if fs::read(&new)? != bytes {
-        let _ = fs::remove_file(&new);
+    let r = place_by(&new, from, to);
+    if r.is_err() {
+        let _ = fs::remove_file(&new); // or half of it, when the disk is full
+    }
+    r
+}
+
+fn place_by(new: &Path, from: &Path, to: &Path) -> io::Result<()> {
+    let bytes = fs::read(from)?;
+    let mut file = fs::File::create(new)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?; // on the disk, not only in memory, before the old one goes
+    drop(file);
+    if fs::read(new)? != bytes {
         return Err(io::Error::other("the copy is not the same as the original"));
     }
-    if to.exists() {
-        set_aside(to)?;
+    // everything that was running has just been told to close, and may need a moment to end
+    for _ in 0..15 {
+        if fs::rename(new, to).is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
-    fs::rename(&new, to)
+    let old = if to.exists() { Some(park(to)?) } else { None };
+    let r = fs::rename(new, to);
+    if let Some(old) = old {
+        let _ = if r.is_ok() { fs::remove_file(old) } else { fs::rename(old, to) };
+    }
+    r
 }
 
 const ASIDE: &str = "deskslab-old-";
@@ -680,17 +713,21 @@ fn sweep() {
             let _ = fs::remove_file(e.path());
         }
     }
+    update::clear();
+}
+
+/// Get rid of a program file that may be running.
+fn set_aside(exe: &Path) -> io::Result<()> {
+    fs::remove_file(exe).or_else(|_| park(exe).map(|_| ()))
 }
 
 /// Move a program file that may be running to the Temp folder. The next start deletes it, or Windows does.
-fn set_aside(exe: &Path) -> io::Result<()> {
-    if fs::remove_file(exe).is_ok() {
-        return Ok(());
-    }
+fn park(exe: &Path) -> io::Result<PathBuf> {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let name = format!("{ASIDE}{stamp}.tmp");
     // Temp is nearly always on the same drive; if not, park it next to the program
-    fs::rename(exe, std::env::temp_dir().join(&name)).or_else(|_| fs::rename(exe, exe.with_file_name(&name)))
+    let to = |place: PathBuf| fs::rename(exe, &place).map(|_| place);
+    to(std::env::temp_dir().join(&name)).or_else(|_| to(exe.with_file_name(&name)))
 }
 
 /// Set everything up. Only a missing program or Workspace is a failure; anything else is noted and passed over.
@@ -707,10 +744,21 @@ pub fn install(c: &Choices, tell: &mut dyn FnMut(Step, State)) -> std::result::R
     stop(WALL_CLASS);
     let me = std::env::current_exe().map_err(|e| format!("Windows would not say where this program is: {e}"))?;
     let exe = p.installed_exe();
-    fs::create_dir_all(&p.install)
-        .and_then(|_| fs::create_dir_all(&p.data))
-        .and_then(|_| place_program(&me, &exe))
-        .map_err(|e| format!("Could not copy the program to {}: {e}", p.install.display()))?;
+    out.from = shell::version_of(&exe);
+    let placed =
+        fs::create_dir_all(&p.install).and_then(|_| fs::create_dir_all(&p.data)).and_then(|_| place_program(&me, &exe));
+    if let Err(e) = placed {
+        if updating && !p.sandbox {
+            // the old version is still there: nobody should be left without their side bar
+            let parts = [(settings.wallpaper, Part::Wall), (settings.bar, Part::Bar)];
+            for (_, part) in parts.into_iter().filter(|(on, _)| *on) {
+                start(part);
+            }
+        }
+        let why = format!("Could not copy the program to {}: {e}", p.install.display());
+        log::note(&why);
+        return Err(why);
+    }
     // a missing text file is no reason to stop
     if let Err(e) = fs::write(p.install.join(guide::LEGAL_FILE), guide::LEGAL_TEXT.replace('\n', "\r\n")) {
         log::note(&format!("the licence file could not be written: {e}"));
@@ -983,6 +1031,8 @@ pub fn uninstall(put_files_back: bool, tell: &mut dyn FnMut(&str)) -> Vec<String
     }
     let made = fs::read_to_string(made_list()).unwrap_or_default();
     tidy::remove_if_empty(made.lines().map(PathBuf::from).collect());
+    // a downloaded version that was just closed may need a moment to end
+    let _ = patiently(update::folder_is_gone);
     // this includes the undo records: from here on, tidied files are simply files in the Workspace
     if let Err(e) = remove_own_folder(&p.data) {
         problems.push(format!("{} could not be removed: {e}", p.data.display()));
@@ -1024,8 +1074,7 @@ mod tests {
     #[test]
     fn a_program_that_is_held_for_a_moment_is_put_in_place() {
         use std::os::windows::fs::OpenOptionsExt;
-        let dir = std::env::temp_dir().join(format!("deskslab-held-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = crate::paths::empty("held");
         let (from, to) = (dir.join("from.exe"), dir.join("to.exe"));
         fs::write(&from, "new").unwrap();
         fs::write(&to, "old").unwrap();
@@ -1040,6 +1089,30 @@ mod tests {
         // what does not go away by itself is still an error, and at once
         let t = Instant::now();
         assert!(place_program(&dir.join("gone.exe"), &to).is_err() && t.elapsed() < Duration::from_secs(2));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn when_the_new_program_does_not_get_there_the_old_one_goes_back() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = crate::paths::empty("back");
+        let (from, to) = (dir.join("from.exe"), dir.join("to.exe"));
+        fs::write(&from, "new").unwrap();
+        fs::write(&to, "old").unwrap();
+        // held in a way that lets it be written and read, but not be renamed
+        let hold = || fs::File::options().create(true).append(true).share_mode(3).open(dir.join("to.new")).unwrap();
+        let held = hold();
+        assert!(place_now(&from, &to).is_err());
+        assert_eq!(fs::read(&to).unwrap(), b"old");
+        drop(held);
+        // the old one itself is held: it stays, and no half new one beside it
+        let held = fs::File::options().read(true).share_mode(1).open(&to).unwrap();
+        assert!(place_now(&from, &to).is_err());
+        assert_eq!(fs::read(&to).unwrap(), b"old");
+        assert!(!dir.join("to.new").exists());
+        drop(held);
+        place_now(&from, &to).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"new");
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1063,7 +1136,7 @@ mod tests {
 
     #[test]
     fn only_its_own_folder_can_be_deleted() {
-        let d = std::env::temp_dir().join(format!("deskslab-own-{}", std::process::id()));
+        let d = crate::paths::empty("own");
         fs::create_dir_all(d.join("Deskslab")).unwrap();
         assert!(remove_own_folder(&d).is_err());
         assert!(d.is_dir());

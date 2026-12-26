@@ -1,5 +1,6 @@
 //! Small helpers around the Windows shell: shortcuts, opening things, running programs, folder listings.
 
+use crate::update::Version;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,6 +8,9 @@ use std::sync::{Arc, Mutex};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Security::{GetLengthSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+use windows::Win32::Storage::FileSystem::{
+    GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO,
+};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::*;
 use windows::Win32::System::ProcessStatus::EnumProcesses;
@@ -135,6 +139,23 @@ pub fn new_folder_name() -> String {
             let _ = FreeLibrary(shell);
         }
         Some(from_wide(&buf)).filter(|s| !s.is_empty()).unwrap_or_else(|| "New folder".into())
+    }
+}
+
+/// The version that a program file says it is.
+pub fn version_of(exe: &Path) -> Option<Version> {
+    let file = HSTRING::from(exe);
+    unsafe {
+        let n = GetFileVersionInfoSizeW(&file, None);
+        let mut info = vec![0u8; n as usize];
+        GetFileVersionInfoW(&file, 0, n, info.as_mut_ptr() as *mut _).ok()?;
+        let (mut at, mut size) = (std::ptr::null_mut(), 0);
+        let found = VerQueryValueW(info.as_ptr() as *const _, w!("\\"), &mut at, &mut size).as_bool();
+        if !found || (size as usize) < size_of::<VS_FIXEDFILEINFO>() {
+            return None;
+        }
+        let v = std::ptr::read_unaligned(at as *const VS_FIXEDFILEINFO);
+        Some(Version::new((v.dwFileVersionMS >> 16) as u16, v.dwFileVersionMS as u16, (v.dwFileVersionLS >> 16) as u16))
     }
 }
 

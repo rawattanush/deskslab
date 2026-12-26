@@ -949,15 +949,12 @@ fn reason(code: u32, from: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
 
     /// A throwaway folder with a desktop in it.
     struct Pc(PathBuf);
     impl Pc {
         fn new() -> Self {
-            static N: AtomicU32 = AtomicU32::new(0);
-            let n = N.fetch_add(1, Ordering::Relaxed);
-            let root = std::env::temp_dir().join(format!("deskslab-test-{}-{n}", std::process::id()));
+            let root = crate::paths::empty("test");
             fs::create_dir_all(root.join("Desktop")).unwrap();
             Self(root)
         }
@@ -1590,16 +1587,7 @@ mod tests {
     fn links_stay() {
         let pc = Pc::new();
         fs::create_dir(pc.at("Real")).unwrap();
-        // a junction needs no special rights
-        use std::os::windows::process::CommandExt;
-        let made = std::process::Command::new("cmd")
-            .creation_flags(0x0800_0000) // no window
-            .args(["/c", "mklink", "/J"])
-            .arg(pc.at("Desktop").join("Link"))
-            .arg(pc.at("Real"))
-            .output()
-            .unwrap();
-        assert!(made.status.success());
+        crate::paths::link(&pc.at("Desktop").join("Link"), &pc.at("Real"));
         let p = pc.scan();
         assert!(why(&p, "Link").contains("link"));
         fs::remove_dir(pc.at("Desktop").join("Link")).unwrap();

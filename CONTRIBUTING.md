@@ -43,7 +43,7 @@ request.
 | `src/arrivals.rs` | what is new and gets a dot |
 | `src/usage.rs` | how busy the PC is |
 | `src/setup.rs` | installing, starting and removing |
-| `src/update.rs` | the update notice, the only part that goes online |
+| `src/update.rs`, `src/update/fetch.rs` | the update notice and the update, the only part that goes online |
 | `src/wall/` | the live wallpaper; its scenes are in `scenes.rs`, `shaders/` and `assets/scenes/` |
 | `src/style.rs`, `src/gfx.rs` | the look, and drawing with Direct2D |
 
@@ -51,8 +51,9 @@ request.
 
 - **Files come first.** Deskslab never deletes, overwrites or copies someone's files. A change to `tidy.rs` needs a test.
 - **No administrator rights, no new dependencies** without a very good reason.
-- **No network** except for the update notice in `src/update.rs`. Its address stays a constant, nothing it receives is
-  opened, run or shown apart from a version number, and it never downloads anything.
+- **No network** except for updates in `src/update.rs`. Addresses stay constants, nothing is downloaded before somebody
+  presses Update, and nothing is started unless its signature is right. A change there needs a test with a server that
+  misbehaves.
 - **Light on the PC.** Nothing may run while the desktop is out of sight.
 - A wallpaper must be your own work or carry a licence that allows sharing it. Say in the pull request who made it.
 

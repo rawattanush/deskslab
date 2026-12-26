@@ -75,7 +75,7 @@ const USE: [(&str, &str); 11] = [
     ("CHANGE THE WALLPAPER", "Click one of the small pictures at the bottom of the side bar. The bar takes on its colours. The + adds a picture of your own."),
     ("TIDY THE DESKTOP AGAIN", "Click Tidy the desktop in the side bar; Undo next to it takes that back. To see every file and where it will go first, right-click the top of the side bar and choose it there."),
     ("PUT EVERYTHING BACK", "Put it back, on the first page of this window, undoes the last thing Deskslab moved: a tidy, a drop on the side bar, or a day of keeping it tidy. Press it again for the one before."),
-    ("UPDATE DESKSLAB", "Check for updates now, on the first page of this window, looks for a new version. Update available opens the download page. Open the new file and press Update; your settings and files stay. Get it from that page only, never from a message or another site."),
+    ("UPDATE DESKSLAB", "Press Update now in the side bar or on the first page of this window. Deskslab gets the latest version from its page on GitHub, checks that it is genuine, installs it and starts again; your settings and files stay. Check for updates now looks for one right away."),
     ("OPEN THIS WINDOW", "Find Deskslab in the Start menu, or right-click the top of the side bar and choose Settings."),
 ];
 
@@ -87,7 +87,7 @@ const QUESTIONS: [(&str, &str); 10] = [
     ("WHY DID SOMETHING STAY ON THE DESKTOP?", "Programs, files in use and things a shortcut points to could stop working if they moved. Some app shortcuts belong to all users of the PC, and Windows lets only an administrator move those. After tidying, click the line in the side bar to see the reason for each. If something in a folder is open, close it and tidy again."),
     ("DOES IT SLOW THE PC DOWN?", "No. The wallpaper draws only while you can see the desktop. Behind a maximised window, on battery saver or with the screen locked it stops completely."),
     ("WHY IS THE WALLPAPER NOT MOVING?", "Some motion is slow, or comes now and then, like a blink. It also rests on battery saver and over remote desktop. On a PC without a suitable graphics chip it is a still picture."),
-    ("DOES IT GO ONLINE?", "Only for the update notice. At each start, twice a day and when you click, it asks GitHub for the number of the latest version; nothing about you is sent, and nothing is downloaded. Switch it off on the first page and Deskslab never goes online."),
+    ("DOES IT GO ONLINE?", "Only for its updates. At each start, twice a day and when you click, it asks GitHub for the number of the latest version; nothing about you is sent. A new version is downloaded only when you press Update now. Switch the update notice off on the first page and Deskslab never goes online."),
     ("WHAT HAPPENS IF I REMOVE IT?", "The program, its settings and the wallpaper go, and your old desktop picture and icons come back. The Workspace and your files stay, or return to the desktop first if you choose that."),
     ("CAN I CHANGE THE WORKSPACE?", "Add, rename and remove folders inside it as you like. To move the Workspace itself, follow the steps in the manual."),
 ];
@@ -116,7 +116,7 @@ fn legal() -> Vec<Entry> {
 const LEGAL: [(&str, &str); 6] = [
     ("AT YOUR OWN RISK", "You use Deskslab at your own risk. As far as the law allows, its authors are not liable for any damage: to your PC or other property, to files, or to work or income. Keep backups of files that matter."),
     ("FREE TO USE, CHANGE AND SHARE", "Deskslab is open source under the MIT licence, at home and at work. It comes without any warranty. Pass the licence text on with it."),
-    ("PRIVACY", "Nothing about you is collected or sent. Settings, undo records and the log stay on this PC, and removing Deskslab deletes them. The update notice asks GitHub for a version number, if you leave it on."),
+    ("PRIVACY", "Nothing about you is collected or sent. Settings, undo records and the log stay on this PC, and removing Deskslab deletes them. The update notice asks GitHub for a version number, if you leave it on, and a new version is downloaded when you press Update now."),
     ("THE PICTURES", "Horizon, Aurora, Night Rain and Swell are part of Deskslab. The other pictures belong to their authors and are not under the MIT licence: enjoy them as wallpapers, and ask before publishing them elsewhere."),
     ("FLICKERING LIGHTS", "Some wallpapers have lights that flicker or pulse. If you are sensitive to that, choose a calm one or switch the live wallpaper off."),
     ("NAMES", "Windows is a trademark of Microsoft. Deskslab is an independent project that Microsoft neither made nor endorses."),
