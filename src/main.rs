@@ -123,9 +123,14 @@ fn undo() -> Outcome {
     }
 }
 
+/// The number at `i`, or the usual one. "nan" and "inf" can be read as numbers, too, but no limit holds the first.
+fn number(a: &[String], i: usize, usual: f64) -> f64 {
+    a.get(i).and_then(|v| v.parse().ok()).filter(|n: &f64| n.is_finite()).unwrap_or(usual)
+}
+
 /// `--draw SCENE FILE [WIDTH HEIGHT SECONDS FRAMES STEP]`
 fn draw(a: &[String]) -> Outcome {
-    let n = |i: usize, usual: f64| a.get(i).and_then(|v| v.parse().ok()).unwrap_or(usual);
+    let n = |i, usual| number(a, i, usual);
     let [scene, file, ..] = a else { return Err("--draw SCENE FILE [WIDTH HEIGHT SECONDS FRAMES STEP]".into()) };
     let (w, h) = (n(2, 1920.0).clamp(16.0, 8192.0) as u32, n(3, 1200.0).clamp(16.0, 8192.0) as u32);
     let frames = n(5, 1.0).clamp(1.0, 10_000.0) as usize;
@@ -138,7 +143,19 @@ fn shot(a: &[String]) -> Outcome {
     let img = if page == "bar" {
         bar::shot(a.get(2).map_or("", String::as_str), a.get(3).map_or("", String::as_str))
     } else {
-        window::shot(page, a.get(2).and_then(|v| v.parse().ok()).unwrap_or(1.0f32).clamp(0.5, 4.0))
+        window::shot(page, number(a, 2, 1.0).clamp(0.5, 4.0) as f32)
     };
     img.and_then(|i| wall::image::write(Path::new(file), &i)).map_err(|e| e.message())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_no_number_is_the_usual_one() {
+        let a = ["12.5", "nan", "NaN", "-inf", "infinity", "1e999", "", "aurora"].map(String::from);
+        assert_eq!(number(&a, 0, 7.0), 12.5);
+        assert!((1..9).all(|i| number(&a, i, 7.0) == 7.0));
+    }
 }
