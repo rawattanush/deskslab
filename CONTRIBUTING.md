@@ -30,6 +30,10 @@ mkdir "$env:DESKSLAB_SANDBOX\Desktop"
 every step. With `-Real` it does so on the actual PC; only use that on a virtual machine. GitHub runs both for every pull
 request.
 
+The big test suite is in [`tests/golden`](tests/golden/README.md): deadlocks, attacks, faked updates, programs ended
+half-way, speed. Run `python tests\golden\golden.py quick` while you work, and without `quick` before a release. It runs
+on made-up PCs and hidden screens, so your own desktop stays as it is.
+
 ## Where things are
 
 | | |
@@ -46,6 +50,7 @@ request.
 | `src/update.rs`, `src/update/fetch.rs` | the update notice and the update, the only part that goes online |
 | `src/wall/` | the live wallpaper; its scenes are in `scenes.rs`, `shaders/` and `assets/scenes/` |
 | `src/style.rs`, `src/gfx.rs` | the look, and drawing with Direct2D |
+| `tests/golden/` | the test suite, and how it works |
 
 ## House rules
 
