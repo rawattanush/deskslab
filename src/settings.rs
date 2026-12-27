@@ -1,7 +1,7 @@
 //! The few choices Deskslab remembers: a plain `name=value` file that can be read and edited by hand.
 
 use crate::keys;
-use crate::paths::paths;
+use crate::paths::{self, paths};
 use crate::setup::Turn;
 use crate::tidy::Kind;
 use std::path::{Path, PathBuf};
@@ -129,7 +129,9 @@ impl Settings {
         std::fs::create_dir_all(&paths().data)?;
         let new = file.with_extension(format!("new{}", std::process::id()));
         std::fs::write(&new, self.text())?;
-        std::fs::rename(&new, &file)
+        paths::replace(&new, &file).inspect_err(|_| {
+            let _ = std::fs::remove_file(&new);
+        })
     }
 
     /// Change one thing without losing what another Deskslab process saved meanwhile.

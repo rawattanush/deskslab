@@ -9,7 +9,7 @@
 //! * It runs in a process of its own (`--auto`) that ends as soon as it is done, never during a game or a presentation,
 //!   never with administrator rights, and only while the switch is on.
 
-use crate::paths::paths;
+use crate::paths::{self, paths};
 use crate::settings::Settings;
 use crate::tidy::{self, HIDDEN_OR_SYSTEM};
 use crate::{arrivals, log, setup, shell};
@@ -99,7 +99,7 @@ impl Memory {
     fn save(&self) -> io::Result<()> {
         let new = file().with_extension(format!("new{}", std::process::id()));
         fs::write(&new, self.text())?;
-        fs::rename(&new, file()).inspect_err(|_| {
+        paths::replace(&new, &file()).inspect_err(|_| {
             let _ = fs::remove_file(&new);
         })
     }

@@ -2,7 +2,7 @@
 //! a dot on their folders. While the desktop icons are hidden, this is how somebody finds a new file again.
 
 use crate::auto;
-use crate::paths::paths;
+use crate::paths::{self, paths};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -78,7 +78,7 @@ impl New {
     fn save(&self) {
         let new = file().with_extension(format!("new{}", std::process::id()));
         let text: String = self.0.iter().map(|x| format!("{}\r\n", x.0.display())).collect();
-        if fs::write(&new, text).and_then(|_| fs::rename(&new, file())).is_err() {
+        if fs::write(&new, text).and_then(|_| paths::replace(&new, &file())).is_err() {
             let _ = fs::remove_file(&new);
         }
     }

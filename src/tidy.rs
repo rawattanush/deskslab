@@ -781,14 +781,14 @@ pub fn undo(
     progress(total, total);
     if kept.is_empty() {
         remove_if_empty(made);
-        fs::rename(record, record.with_extension(DONE))?;
+        paths::replace(record, &record.with_extension(DONE))?;
     } else {
         kept.reverse();
         let made = made.iter().map(|d| format!("made\t{}", d.display()));
         let lines: Vec<String> = [HEADER.to_string()].into_iter().chain(made).chain(kept).collect();
         let new = record.with_extension("new");
         fs::write(&new, lines.join("\r\n") + "\r\n")?;
-        fs::rename(&new, record)?;
+        paths::replace(&new, record)?;
     }
     Ok(report)
 }

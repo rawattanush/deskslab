@@ -117,8 +117,9 @@ mod tests {
             assert!(log.contains(&format!("\n## {} - ", r.version)), "{} is not in the changelog", r.version);
             assert!(!r.features.is_empty() || !r.fixes.is_empty(), "{} says nothing", r.version);
         }
-        // all of the changelog but the first version, which had nothing before it
-        let told = log.lines().filter(|l| l.starts_with("## ")).count();
+        // all of the changelog but the first version, which had nothing before it, and what is not released yet
+        let version = |l: &&str| l.strip_prefix("## ").is_some_and(|v| v != "Unreleased");
+        let told = log.lines().filter(version).count();
         assert_eq!(told, RELEASES.len() + log.contains("\n## 1.0.0") as usize);
     }
 

@@ -144,6 +144,21 @@ fn lower(p: &Path) -> String {
     s.strip_prefix("\\\\?\\").unwrap_or(&s).trim_end_matches('\\').to_string()
 }
 
+/// Put a new file in the place of the old one. Another program may be opening that one in this very moment, a virus scanner
+/// or a backup, and then Windows refuses: so try again for a moment before giving up.
+pub fn replace(new: &Path, old: &Path) -> std::io::Result<()> {
+    for _ in 0..20 {
+        match std::fs::rename(new, old) {
+            // 5: access denied, 32: in use
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => {
+                std::thread::sleep(std::time::Duration::from_millis(15))
+            }
+            r => return r,
+        }
+    }
+    std::fs::rename(new, old)
+}
+
 /// An empty folder for a test. A test that was ended by force leaves its folder behind, and Windows gives the number of an
 /// old process to a new one: so what is there goes first.
 #[cfg(test)]
@@ -171,6 +186,40 @@ pub fn link(at: &Path, to: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_that_somebody_is_reading_is_replaced_a_moment_later() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::{Duration, Instant};
+        let d = empty("replace");
+        let (new, old) = (d.join("a.new"), d.join("a.txt"));
+        let text = |p: &Path| std::fs::read_to_string(p).unwrap();
+        // as most programs open a file: others may read and write it, but not replace it
+        let hold = || std::fs::OpenOptions::new().read(true).share_mode(3).open(&old).unwrap();
+        std::fs::write(&old, "old").unwrap();
+        std::fs::write(&new, "new").unwrap();
+        let reader = hold();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            drop(reader);
+        });
+        replace(&new, &old).unwrap();
+        t.join().unwrap();
+        assert_eq!((text(&old).as_str(), new.exists()), ("new", false));
+        // somebody who never lets go: an error, soon, and nothing is lost
+        std::fs::write(&new, "newer").unwrap();
+        let reader = hold();
+        let start = Instant::now();
+        assert!(replace(&new, &old).is_err());
+        assert!(start.elapsed() < Duration::from_secs(3));
+        drop(reader);
+        assert_eq!((text(&old).as_str(), text(&new).as_str()), ("new", "newer"));
+        // something else is wrong: no waiting
+        let start = Instant::now();
+        assert!(replace(&d.join("nothing"), &old).is_err());
+        assert!(start.elapsed() < Duration::from_millis(200));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn within_respects_folder_boundaries() {
