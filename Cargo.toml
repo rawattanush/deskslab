@@ -63,7 +63,7 @@ features = [
 
 # Already a part of `windows`; it is named here because `#[implement]` refers to it by name.
 [dependencies.windows-core]
-version = "0.58"
+version = "0.101"
 
 [profile.release]
 opt-level = "s"
